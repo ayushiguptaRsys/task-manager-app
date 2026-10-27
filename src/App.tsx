@@ -1,7 +1,7 @@
 import "./App.css";
 
 function App() {
-  return <>new config</>;
+  return <>This is new data</>;
 }
 
 export default App;
