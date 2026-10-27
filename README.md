@@ -47,6 +47,4 @@ export default tseslint.config({
     ...react.configs['jsx-runtime'].rules,
   },
 })
-
-branch-sync conflict test: child modified README.
 ```
