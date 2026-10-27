@@ -1,5 +1,7 @@
+import "./App.css";
+
 function App() {
-  return <>hello world</>;
+  return <>bye bye bye</>;
 }
 
 export default App;
