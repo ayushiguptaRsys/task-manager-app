@@ -1,0 +1,15 @@
+# Branch exclusion list for branch-sync
+#
+# One branch per line. Blank lines and lines starting with '#' are ignored.
+#
+# Exact branch names:
+  Release-5
+ Release-6
+#   
+#
+# Wildcard patterns (use * and ?):
+#   *-temp
+#   release-*-scratch
+#   WIP-*
+#   
+# These branches are skipped entirely: never merged into, never pushed.

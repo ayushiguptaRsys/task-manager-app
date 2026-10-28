@@ -81,7 +81,25 @@ flowchart TD
 
 **Top-level parent (in progress)** — a branch is a root when it has an open PR into `mainBranch`. Nested parent branches are discovered from open PRs into them; branch names are ignored when `allowBranchRelation: true` (default). With `allowBranchRelation: false`, the configured `releasePrefix` still determines eligible top-level branches.
 
-Finished releases with no open PRs are skipped. Names starting with any configured `skipPrefixes` (for example `Backup`) and the small `exclude` list are skipped.
+Finished releases with no open PRs are skipped. Names starting with any configured `skipPrefixes` (for example `Backup`) and anything excluded (see **Exclusions** below) are skipped.
+
+### Discovery mode — `syncMode`
+
+`syncMode` in the config chooses how candidates are found:
+
+| Value | What is synced |
+|-------|----------------|
+| `pr-only` (default) | Only branches reachable from open PRs (the PR graph). |
+| `prefix-only` | Only branches whose name starts with `releasePrefix` — no PR needed. |
+| `both` | The union of the two: PR-derived branches **plus** every `releasePrefix` branch, de-duplicated. |
+
+In `prefix-only` and `both`, a top-level branch is any `releasePrefix` branch whose parent (by git ancestry) is `mainBranch`; its children are the other matching branches that descend from it. Discovery needs no list of branch names — neither in `targets`, on the command line, nor in the config. This is why `targets` can stay empty for normal operation.
+
+A branch found by prefix **needs no pull request and no child** to be synced: it is in progress by definition, so it is merged, tested and pushed like any other release. Its children are found from git history (`merge-base`) rather than from PRs, and each child is updated from its direct parent. A branch that descends from two unrelated parents is left unattached and logged as `ancestry-ambiguous`.
+
+`releasePrefix` may be written with or without the trailing wildcard — `"Release-*"` and `"Release-"` mean the same thing and both match `Release-Foo`. (A literal `"Release-*"` used to be pasted into `"$prefix*"`, becoming `Release-**`; that was a bug and is fixed.)
+
+In `pr-only` mode a branch with no PR is never touched. That is unchanged and intentional.
 
 **Child** — open PR (including draft) whose **base** is its direct parent branch. This relation is followed recursively, so grandchildren receive updates from their parent, not directly from the root. Siblings are processed in parallel at each depth; PR creation order remains available for plan display.
 
@@ -94,6 +112,47 @@ Finished releases with no open PRs are skipped. Names starting with any configur
 - With `allowBranchRelation: false`, names that contain `releasePrefix`-like text but do not start with `releasePrefix` (warn in the summary; do not guess)
 
 Opening a PR into the release when work starts is enough. No JSON list of branches is needed for normal operation.
+
+---
+
+## Exclusions
+
+Four layers, applied in this order, decide what is skipped. A skipped branch is never merged into and never pushed.
+
+**1. `skipPrefixes` (config)** — any branch whose name starts with one of these is skipped. Default: `["Backup"]`.
+
+**2. `exclude` / `excludePatterns` / `excludePRs` (config)** — in `config/branch-sync.json`:
+
+- `exclude`: exact branch names.
+- `excludePatterns`: wildcard patterns (`*` and `?`), e.g. `"*-temp"`, `"WIP-*"`.
+- `excludePRs`: PR numbers whose branches are ignored during discovery (never a release, never a child).
+
+**3. `.opencode/branch-sync/exclude-branches.txt`** — one rule per line; `#` comments and blank lines are ignored. A line containing `*` or `?` is treated as a wildcard pattern, anything else as an exact branch name. Merged into `exclude`/`excludePatterns` at startup.
+
+```text
+# exact names
+Release-Legacy
+old-feature
+
+# wildcard patterns
+*-temp
+WIP-*
+```
+
+**4. `.opencode/branch-sync/exclude-prs.txt`** — one PR number per line; comments and blanks ignored; non-numeric lines are dropped. Merged into `excludePRs` at startup.
+
+Both files are optional. If absent, only the config lists apply. Each run logs what was loaded (`branch-sync:exclude-branches=...`, `branch-sync:exclude-patterns=...`, `branch-sync:exclude-prs=...`), so a typo in the file is visible in the log.
+
+---
+
+## Reports
+
+Every run writes a report containing successes, skipped branches and PRs, conflicts (with file list), test failures (with output) and push failures (with reason).
+
+- **Tracked report** — one rolling file (`reportFile`, default `branch-sync-report.md`) keeping the last `reportHistory` runs (default 20).
+- **Date-wise reports** — set `"reportDateWise": true` to write one file per run into a date folder instead: `.opencode/branch-sync/reports/<YYYY-MM-DD>/branch-sync-report-<HH-MM-SS>.md`. Nothing is overwritten, so the full history is kept and easy to browse by day. The rolling file is not written while this is on.
+- **Session report** — `sessionReportFile` (append-only; empty string disables it).
+- **Live summary** — `branch-sync-live-summary.md` is rewritten as each branch finishes, so a run that dies still shows what completed.
 
 **Optional override — `targets` (no-PR / test runs):** when `targets` is set in `.opencode/branch-sync/config/branch-sync.json`, the plan comes **only** from that list. PR discovery is ignored, so real PRs are never touched, and no comments are posted because children have no PR number. Use it for testing or repositories where PR metadata cannot be used; leave `targets` empty for normal PR-driven operation. Two target-list forms are supported:
 
@@ -228,7 +287,7 @@ GitHub Actions uses its repository token; a local run uses the person's credenti
 
 ## What this includes
 
-1. Tiny config — pause switch, exclude names, `mainBranch`, `releasePrefix`, test command (`testCommand`; set `useTestCommand: true` to run it instead of the built-in Jest 29 runner), prompt switches (`promptBeforeRun`, `promptBeforePush`), report options
+1. Tiny config — pause switch, discovery mode (`syncMode`), exclusions (`exclude`, `excludePatterns`, `excludePRs`, plus `exclude-branches.txt` / `exclude-prs.txt`), `mainBranch`, `releasePrefix`, test command (`testCommand`; set `useTestCommand: true` to run it instead of the built-in Jest 29 runner), prompt switches (`promptBeforeRun`, `promptBeforePush`), report options (`reportDateWise` for per-run date folders)
 2. `.opencode/branch-sync/scripts/branch-sync.ps1` — discover, merge, test, push, comment, summary, tracked report
 3. GitHub Actions trigger after a PR merge to `mainBranch`, plus a manual workflow trigger
 4. GitHub protection on `mainBranch` so the script cannot push it

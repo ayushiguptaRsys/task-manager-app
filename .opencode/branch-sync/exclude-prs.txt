@@ -1,0 +1,8 @@
+# PR exclusion list for branch-sync
+#
+# One PR number per line. Blank lines and lines starting with '#' are ignored.
+# Pull requests listed here are ignored during discovery: their branches are
+# neither treated as releases nor as children, and they are never synced.
+#
+# Example:
+    5

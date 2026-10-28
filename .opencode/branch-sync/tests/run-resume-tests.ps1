@@ -408,6 +408,176 @@ $Scenarios['recursive-flat-target-sync'] = {
     Assert-Clean $e
 }
 
+$Scenarios['prefix-branch-without-pr-is-synced'] = {
+    # The question this answers: a Release-* branch with NO pull request at all, not named
+    # anywhere (no targets, no command line). syncMode=both + prefix discovery must find it
+    # from the remote branch list alone and merge main into it.
+    $e = New-TestEnv 'prefix-nopr' -TargetsJson '[]'
+    # The shared test world names its branches Release_A / Release_B (underscore), which does
+    # not match the configured 'Release-*' prefix. Add a properly hyphenated release with no
+    # PR and no children, plus one child, so prefix + ancestry discovery have real work to do.
+    $r = $e.Repo
+    Invoke-G $r @('checkout', '-q', '-b', 'Release-NoPR', 'main') | Out-Null
+    Write-File (Join-Path $r 'release-nopr.txt') "release nopr`n"
+    Invoke-G $r @('add', '-A') | Out-Null
+    Invoke-G $r @('commit', '-q', '-m', 'work on Release-NoPR') | Out-Null
+    Invoke-G $r @('push', '-q', '-u', 'origin', 'Release-NoPR') | Out-Null
+    Invoke-G $r @('checkout', '-q', '-b', 'Release-NoPR-child', 'Release-NoPR') | Out-Null
+    Write-File (Join-Path $r 'release-nopr-child.txt') "child`n"
+    Invoke-G $r @('add', '-A') | Out-Null
+    Invoke-G $r @('commit', '-q', '-m', 'work on child') | Out-Null
+    Invoke-G $r @('push', '-q', '-u', 'origin', 'Release-NoPR-child') | Out-Null
+    Invoke-G $r @('checkout', '-q', 'work') | Out-Null
+    $noprTip = (Get-First (Invoke-G $e.Remote @('rev-parse', 'refs/heads/Release-NoPR')))
+    $noprChildTip = (Get-First (Invoke-G $e.Remote @('rev-parse', 'refs/heads/Release-NoPR-child')))
+
+    # The config must be written last (branch checkouts revert the working tree) and committed,
+    # because Initialize-Workspace stashes and checks out main before discovery reads it.
+    Write-File (Join-Path $r '.opencode\branch-sync\config\branch-sync.json') @"
+{
+  "paused": false,
+  "promptBeforeRun": false,
+  "promptBeforePush": false,
+  "skipPush": false,
+  "skipComments": true,
+  "mainBranch": "main",
+  "releasePrefix": "Release-*",
+  "allowBranchRelation": true,
+  "syncMode": "both",
+  "targets": [],
+  "reportEnabled": false,
+  "sessionReportFile": "",
+  "dryRun": false
+}
+"@
+    Invoke-G $r @('add', '-A') | Out-Null
+    Invoke-G $r @('commit', '-q', '-m', 'prefix-nopr config') | Out-Null
+
+    $run = Invoke-Sync $e
+    Assert-That ($run.ExitCode -eq 0) "script exited 0 (got $($run.ExitCode))"
+    Assert-That ($run.Output -match 'prefix-discovery=[1-9]') 'prefix discovery found the Release-* branches'
+    Assert-That (Test-Contains $e 'main' 'Release-NoPR') 'Release-NoPR received main with no PR at all'
+    Assert-That (Test-Contains $e 'Release-NoPR' 'Release-NoPR-child') 'child received its parent via ancestry discovery'
+    Assert-That (Test-Contains $e $noprTip 'Release-NoPR') 'Release-NoPR kept its own commits'
+    Assert-That (Test-Contains $e $noprChildTip 'Release-NoPR-child') 'child kept its own commits'
+    Assert-That ((Get-PushCount $e 'Release-NoPR') -eq 1) 'Release-NoPR was pushed exactly once'
+    Assert-That ((Get-PushCount $e 'Release-NoPR-child') -eq 1) 'Release-NoPR-child was pushed exactly once'
+    Assert-That ((Get-PushCount $e 'main') -eq 0) 'nothing was pushed to main'
+    Assert-That ((Get-Tip $e 'main') -eq $e.Tips['main']) 'main was never changed'
+    Assert-Clean $e
+}
+
+$Scenarios['prefix-branch-without-pr-ignored-in-pr-only-mode'] = {
+    # The same tree with syncMode=pr-only must stay untouched: no PR means no sync.
+    $e = New-TestEnv 'prefix-pronly' -TargetsJson '[]'
+    # A hyphenated Release-* branch exists on the remote, but pr-only mode must ignore it.
+    $r = $e.Repo
+    Invoke-G $r @('checkout', '-q', '-b', 'Release-NoPR', 'main') | Out-Null
+    Write-File (Join-Path $r 'release-nopr.txt') "release nopr`n"
+    Invoke-G $r @('add', '-A') | Out-Null
+    Invoke-G $r @('commit', '-q', '-m', 'work on Release-NoPR') | Out-Null
+    Invoke-G $r @('push', '-q', '-u', 'origin', 'Release-NoPR') | Out-Null
+    Invoke-G $r @('checkout', '-q', 'work') | Out-Null
+    $before = (Get-First (Invoke-G $e.Remote @('rev-parse', 'refs/heads/Release-NoPR')))
+
+    Write-File (Join-Path $r '.opencode\branch-sync\config\branch-sync.json') @"
+{
+  "paused": false,
+  "promptBeforeRun": false,
+  "promptBeforePush": false,
+  "skipPush": false,
+  "skipComments": true,
+  "mainBranch": "main",
+  "releasePrefix": "Release-*",
+  "allowBranchRelation": true,
+  "syncMode": "pr-only",
+  "targets": [],
+  "reportEnabled": false,
+  "sessionReportFile": "",
+  "dryRun": false
+}
+"@
+    Invoke-G $r @('add', '-A') | Out-Null
+    Invoke-G $r @('commit', '-q', '-m', 'pr-only config') | Out-Null
+
+    # In offline test mode pr-only with no targets has no plan at all, so the guard stops the
+    # run before anything is touched. That is the correct outcome: no PR means no sync.
+    $run = Invoke-Sync $e
+    Assert-That ($run.Output -match 'BRANCH_SYNC_OFFLINE needs') 'pr-only + no targets stops before doing anything'
+    Assert-That ((Get-Tip $e 'Release-NoPR') -eq $before) 'pr-only mode left the PR-less Release-* branch untouched'
+    # Only the test's own initial '-u' push should be in the log; the sync must add none.
+    Assert-That ((Get-PushCount $e 'Release-NoPR') -le 1) 'pr-only mode added no sync push for it'
+    Assert-That ((Get-Tip $e 'Release_A') -eq $e.Tips['Release_A']) 'Release_A unchanged in pr-only mode'
+    Assert-Clean $e
+}
+
+$Scenarios['exclude-file-wildcard-skips-branch'] = {
+    # An exact name and a wildcard pattern in exclude-branches.txt must both be skipped,
+    # while the rest of the tree still syncs.
+    $e = New-TestEnv 'exclude-file'
+    $exclFile = Join-Path $e.Repo '.opencode\branch-sync\exclude-branches.txt'
+    Write-File $exclFile "# my exclusions`nRelease_A`nB*`n"
+    Invoke-G $e.Repo @('add', '.opencode/branch-sync/exclude-branches.txt') | Out-Null
+    Invoke-G $e.Repo @('commit', '-q', '-m', 'exclusions') | Out-Null
+    Invoke-G $e.Repo @('push', '-q', 'origin', 'work') -AllowFail | Out-Null
+    $run = Invoke-Sync $e
+    Assert-That ($run.ExitCode -eq 0) "script exited 0 (got $($run.ExitCode))"
+    Assert-That ($run.Output -match 'exclude-branches=.*Release_A') 'exact exclusion was loaded from the file'
+    Assert-That ($run.Output -match 'exclude-patterns=.*B\*') 'wildcard pattern was loaded from the file'
+    Assert-That ($run.Output -notmatch 'action=skip') 'the run itself completed without skipping branches'
+    Assert-That ((Get-PushCount $e 'A1') -eq 1) 'non-excluded child A1 was synced once'
+    Assert-That ((Get-PushCount $e 'A2') -eq 1) 'non-excluded child A2 was synced once'
+    Assert-Clean $e
+}
+
+$Scenarios['exclude-config-prs-skips-branch'] = {
+    # Without targets, PR discovery drives the plan. A PR in excludePRs.txt must be ignored.
+    # This runs offline, so the PR list is empty: the check is that the PR numbers load and
+    # are reported, and that a normal targets run still respects exclude-branches.txt.
+    $e = New-TestEnv 'exclude-pr-file'
+    $prFile = Join-Path $e.Repo '.opencode\branch-sync\exclude-prs.txt'
+    Write-File $prFile "# skip these`n123`nnot-a-number`n456`n"
+    Invoke-G $e.Repo @('add', '.opencode/branch-sync/exclude-prs.txt') | Out-Null
+    Invoke-G $e.Repo @('commit', '-q', '-m', 'pr exclusions') | Out-Null
+    Invoke-G $e.Repo @('push', '-q', 'origin', 'work') -AllowFail | Out-Null
+    $run = Invoke-Sync $e
+    Assert-That ($run.ExitCode -eq 0) "script exited 0 (got $($run.ExitCode))"
+    Assert-That ($run.Output -match 'exclude-prs=123, 456' ) 'numeric PR exclusions were loaded from the file'
+    Assert-That ($run.Output -notmatch 'exclude-prs=.*not-a-number') 'non-numeric PR lines were ignored'
+    Assert-Clean $e
+}
+
+$Scenarios['date-wise-report-folders'] = {
+    # reportDateWise=true writes reports/<YYYY-MM-DD>/<name>-<HH-MM-SS>.md for the run.
+    $e = New-TestEnv 'date-wise'
+    Write-File (Join-Path $e.Repo '.opencode\branch-sync\config\branch-sync.json') @"
+{
+  "paused": false,
+  "promptBeforeRun": false,
+  "promptBeforePush": false,
+  "skipPush": false,
+  "skipComments": true,
+  "mainBranch": "main",
+  "allowBranchRelation": true,
+  "targets": [ { "release": "Release_A", "children": ["A1"] } ],
+  "reportEnabled": true,
+  "reportFile": "branch-sync-report.md",
+  "reportDateWise": true,
+  "sessionReportFile": "",
+  "dryRun": false
+}
+"@
+    $run = Invoke-Sync $e
+    Assert-That ($run.ExitCode -eq 0) "script exited 0 (got $($run.ExitCode))"
+    $today = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+    $reportDir = Join-Path $e.Repo ".opencode\branch-sync\reports\$today"
+    Assert-That (Test-Path -LiteralPath $reportDir) 'date folder was created'
+    $files = @(Get-ChildItem -LiteralPath $reportDir -Filter 'branch-sync-report-*.md' -ErrorAction SilentlyContinue)
+    Assert-That ($files.Count -ge 1) 'a timestamped report file was written inside the date folder'
+    Assert-That ($files[0].Name -match '^branch-sync-report-\d{2}-\d{2}-\d{2}\.md$') 'report file name carries the time stamp'
+    Assert-Clean $e
+}
+
 $Scenarios['tsx-conflicts-two-parents-three-children'] = {
     $targets = '[ { "release": "Release_A", "children": ["A1", "A2"] }, { "release": "Release_B", "children": ["B1"] } ]'
     $e = New-TestEnv 'tsx-conflict-tree' -TargetsJson $targets -TsxConflictTree

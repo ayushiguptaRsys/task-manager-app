@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [switch]$DryRun,
     [switch]$AssumeYes,
@@ -32,7 +32,8 @@ $script:releasePrefix = ''
 # to this script. The supervisor runs a private copy of the script outside the repo (so it survives the
 # run switching branches) and points BRANCH_SYNC_HOME back at the real folder.
 $script:homeRoot      = if (-not [string]::IsNullOrWhiteSpace($env:BRANCH_SYNC_HOME)) { $env:BRANCH_SYNC_HOME } else { Split-Path $PSScriptRoot -Parent }
-$script:configPath    = Join-Path $PSScriptRoot '..\config\branch-sync.json'
+# Read the real project config even when the supervisor launches a private runtime copy.
+$script:configPath    = Join-Path $script:homeRoot 'config\branch-sync.json'
 $script:buildRoot   = Join-Path $env:TEMP ("branch-sync-build-" + ([guid]::NewGuid().ToString('N').Substring(0, 8)))
 $script:testCmd     = 'node node_modules/jest/node_modules/jest-cli/bin/jest.js --coverage=false --watchAll=false'
 $script:useTestCommand = $false
@@ -45,8 +46,13 @@ $script:promptBeforePush = $true
 $script:promptBeforeRun = $false
 $script:pauseBetweenBranchesSec = 5
 $script:skipPrefixes  = @()
-$script:targets        = @()
+$script:exclude          = @()
+$script:excludePatterns  = @()
+$script:excludePRs       = @()
+$script:targets          = @()
 $script:allowBranchRelation = $true
+$script:syncMode         = 'pr-only'  # 'pr-only', 'prefix-only', 'both'
+$script:discoveredPrefixBranches = @()
 $script:lastTestOutput   = $null
 $script:wsDir         = Join-Path $env:TEMP 'branch-sync-store'
 $script:npmRoot       = Join-Path $env:TEMP 'branch-sync-npm'
@@ -64,6 +70,7 @@ $script:reportEnabled = $true
     $script:reportHistory = 20
     $script:reportFile    = $null
     $script:sessionReportFile = 'branch-sync-session-report.md'
+    $script:reportDateWise = $false
 $script:liveSummaryFile   = 'branch-sync-live-summary.md'
 $script:liveSummaryStatus = 'in-progress'
 $script:liveSummaryNote   = ''
@@ -674,12 +681,21 @@ function Notify-Pr {
         Write-Log -Label 'comment-skipped' -Object @{ branch = $Node.Branch; message = $Message }
         return
     }
+    if ([string]$script:syncMode -eq 'prefix-only') {
+        Write-Log -Label 'comment-skipped-prefix-only' -Object @{ branch = $Node.Branch; message = $Message }
+        return
+    }
+    $branchName = [string]$Node.Branch
+    if (-not [string]::IsNullOrWhiteSpace($branchName) -and (Test-ReleasePrefix -Name $branchName)) {
+        Write-Log -Label 'comment-skipped-release-prefix' -Object @{ branch = $branchName; message = $Message }
+        return
+    }
     if (-not ($Node.Number -and [int]$Node.Number -gt 0)) {
         return
     }
     try {
         Add-PrComment -PrNumber ([int]$Node.Number) -Body "branch-sync: $Message"
-        Write-Log -Label 'commented' -Object @{ pr = $Node.Number; branch = $Node.Branch; status = 'failure' }
+        Write-Log -Label 'commented' -Object @{ pr = $Node.Number; branch = $Node.Branch; status = 'success' }
     }
     catch {
         [void]$script:state.commentFails.Add($Node.Branch)
@@ -696,6 +712,24 @@ function Test-GitRef {
     return ($LASTEXITCODE -eq 0) -and (-not $out)
 }
 
+function Get-ReleasePrefixBase {
+    # The configured releasePrefix may be written either as a plain prefix
+    # ('Release-') or with a trailing wildcard ('Release-*'). Both must mean the
+    # same thing. Previously the value was pasted into "$prefix*", so
+    # 'Release-*' became 'Release-**' and matched no real branch at all.
+    $p = [string]$script:releasePrefix
+    if ([string]::IsNullOrWhiteSpace($p)) { return '' }
+    while ($p.EndsWith('*') -or $p.EndsWith('?')) { $p = $p.Substring(0, $p.Length - 1) }
+    return $p
+}
+
+function Test-ReleasePrefix {
+    param([string]$Name)
+    $base = Get-ReleasePrefixBase
+    if ([string]::IsNullOrWhiteSpace($base)) { return $false }
+    return $Name.StartsWith($base, [System.StringComparison]::Ordinal)
+}
+
 function Test-SkipPrefix {
     param([string]$Name)
     foreach ($p in @($script:skipPrefixes)) {
@@ -704,6 +738,45 @@ function Test-SkipPrefix {
         }
     }
     return $false
+}
+
+function Test-BranchExcluded {
+    param([string]$BranchName)
+    # Check exact match in exclude list
+    if (@($script:exclude) -contains $BranchName) {
+        return $true
+    }
+    # Check wildcard patterns in excludePatterns
+    foreach ($pattern in @($script:excludePatterns)) {
+        if ([string]::IsNullOrWhiteSpace($pattern)) { continue }
+        if ($BranchName -like $pattern) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-PRExcluded {
+    param([int]$PrNumber)
+    if ($PrNumber -le 0) { return $false }
+    return (@($script:excludePRs) -contains $PrNumber)
+}
+
+function Read-ExclusionFile {
+    param([string]$FileName)
+    $path = Join-Path $script:homeRoot $FileName
+    if (-not (Test-Path -LiteralPath $path)) { return @() }
+    try {
+        $lines = @(Get-Content -LiteralPath $path -ErrorAction Stop | Where-Object { 
+            $line = [string]$_
+            -not [string]::IsNullOrWhiteSpace($line) -and -not $line.TrimStart().StartsWith('#')
+        })
+        return @($lines | ForEach-Object { $_.Trim() })
+    }
+    catch {
+        Write-Host "::warning::could not read $FileName : $($_.Exception.Message)"
+        return @()
+    }
 }
 
 function Invoke-GitFetch {
@@ -1769,6 +1842,59 @@ function Test-IsAncestor {
     return ($LASTEXITCODE -eq 0)
 }
 
+function Get-AncestryChildMap {
+    # Works out parent -> children for a set of branches using git history only.
+    # Each branch is attached to its nearest ancestor in the set; top-level branches
+    # (no ancestor in the set) get no entry. Returns @{ parent = @(child, ...) }.
+    # A branch that descends from two unrelated parents is left unattached, because
+    # the relation is ambiguous.
+    param([string[]]$Branches)
+    $map = @{}
+    $names = @($Branches | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Unique)
+    if ($names.Count -lt 2) { return $map }
+
+    # Discovery runs before the main workspace step, so make sure a repo with
+    # up-to-date origin/* refs exists before asking git about ancestry.
+    $workDir = $script:syncRepoDir
+    if ([string]::IsNullOrWhiteSpace($workDir)) {
+        try { $workDir = Initialize-Workspace } catch { return $map }
+    }
+    if ([string]::IsNullOrWhiteSpace($workDir)) { return $map }
+
+    # ancestry matrix, computed once: isAncestor["A|B"] = origin/A is an ancestor of origin/B
+    $isAncestor = @{}
+    foreach ($a in $names) {
+        foreach ($b in $names) {
+            if ($a -eq $b) { continue }
+            if (Test-IsAncestor -Dir $workDir -Ancestor $a -Descendant $b) {
+                $isAncestor["$a|$b"] = $true
+            }
+        }
+    }
+
+    foreach ($b in $names) {
+        $anc = @($names | Where-Object { $_ -ne $b -and $isAncestor.ContainsKey("$_|$b") })
+        if ($anc.Count -eq 0) { continue }
+        $nearest = @()
+        foreach ($a in $anc) {
+            $isNearest = $true
+            foreach ($other in $anc) {
+                if ($other -eq $a) { continue }
+                if ($isAncestor.ContainsKey("$a|$other")) { $isNearest = $false; break }
+            }
+            if ($isNearest) { $nearest += $a }
+        }
+        if ($nearest.Count -ne 1) {
+            Write-Log -Label 'ancestry-ambiguous' -Object @{ branch = $b; candidates = @($nearest) }
+            continue
+        }
+        $parent = $nearest[0]
+        if (-not $map.ContainsKey($parent)) { $map[$parent] = @() }
+        $map[$parent] += $b
+    }
+    return $map
+}
+
 function Resolve-FlatTargetPlan {
     param(
         [string[]]$Names,
@@ -2125,7 +2251,11 @@ function Register-MergeConflict {
     [void]$script:state.conflictDetails.Add(@{ source = $Source; branch = $Branch; files = @($Files) })
     Write-Host "::warning::$Reason"
     Add-BranchResult -Branch $Branch -Source $Source -Action 'conflict' -Reason $Reason
-    Notify-Pr -Node $Node -Message $PrMessage
+    if ([string]$script:syncMode -ne 'prefix-only' -and -not (Test-ReleasePrefix -Name $Branch)) {
+        Notify-Pr -Node $Node -Message $PrMessage
+    } else {
+        Write-Log -Label 'comment-skipped-prefix-only' -Object @{ branch = $Branch; message = 'conflict' }
+    }
 }
 
 function Read-WorktreeText {
@@ -2890,7 +3020,11 @@ function Set-BranchTestFailed {
     Write-Host "::error::tests failed on $branch; not pushed"
     Add-BranchResult -Branch $branch -Source $source -Action 'test-failed' -Reason 'tests failed - branch not pushed'
     Set-NodeState -Branch $branch -Fields @{ phase = 'test-failed' }
-    Notify-Pr -Node $Node -Message "tests failed after merging '$source' into '$branch'. Branch left unchanged and not pushed."
+    if ([string]$script:syncMode -ne 'prefix-only' -and -not (Test-ReleasePrefix -Name $branch)) {
+        Notify-Pr -Node $Node -Message "tests failed after merging '$source' into '$branch'. Branch left unchanged and not pushed."
+    } else {
+        Write-Log -Label 'comment-skipped-prefix-only' -Object @{ branch = $branch; message = 'tests failed' }
+    }
 }
 
 function Publish-MergedBranch {
@@ -2905,7 +3039,7 @@ function Publish-MergedBranch {
         [void]$script:state.testedNotPushed.Add("$source -> $branch")
         Write-Log -Label 'tested-not-pushed' -Object @{ branch = $branch; source = $source }
         Add-BranchResult -Branch $branch -Source $source -Action 'tested-not-pushed' -Reason 'tests passed - push skipped (config skipPush=true)'
-        if ($Node.Number -and [int]$Node.Number -gt 0) {
+        if ($Node.Number -and [int]$Node.Number -gt 0 -and [string]$script:syncMode -ne 'prefix-only' -and -not (Test-ReleasePrefix -Name $branch)) {
             $short = $srcSha.Substring(0, [Math]::Min(7, $srcSha.Length))
             Notify-Pr -Node $Node -Message "test merge of '$source' @ $short into '$branch' passed. Push skipped by config (skipPush=true)."
         }
@@ -2943,7 +3077,11 @@ function Publish-MergedBranch {
         [void]$script:state.pushFailDetails.Add(@{ source = $source; branch = $branch; output = $pushErr })
         Write-Host "::error::push rejected for $branch (possibly branch protection); left unchanged"
         Add-BranchResult -Branch $branch -Source $source -Action 'push-failed' -Reason 'push rejected (branch protection or remote moved)'
-        Notify-Pr -Node $Node -Message "push of '$source' into '$branch' was rejected (branch protection or remote moved). Branch left unchanged."
+        if ([string]$script:syncMode -ne 'prefix-only' -and -not (Test-ReleasePrefix -Name $branch)) {
+            Notify-Pr -Node $Node -Message "push of '$source' into '$branch' was rejected (branch protection or remote moved). Branch left unchanged."
+        } else {
+            Write-Log -Label 'comment-skipped-prefix-only' -Object @{ branch = $branch; message = 'push-failed' }
+        }
         return $false
     }
     # Crash window on purpose: pushed, but not yet recorded. A resume must cope (the branch then
@@ -2955,7 +3093,7 @@ function Publish-MergedBranch {
     Write-Log -Label 'updated' -Object @{ branch = $branch; source = $source; partial = @($PartialFiles) }
     $pushReason = 'merged and pushed to remote'
     $pushMessage = $null
-    if ($Node.Number -and [int]$Node.Number -gt 0) {
+    if ($Node.Number -and [int]$Node.Number -gt 0 -and [string]$script:syncMode -ne 'prefix-only' -and -not (Test-ReleasePrefix -Name $branch)) {
         $short = $srcSha.Substring(0, [Math]::Min(7, $srcSha.Length))
         $pushMessage = "merged '$source' @ $short into '$branch'. Tests passed before push."
     }
@@ -3075,7 +3213,13 @@ function Register-BranchError {
     [void]$script:state.errorDetails.Add(@{ source = $source; branch = $branch; message = $msg })
     Add-BranchResult -Branch $branch -Source $source -Action 'error' -Reason "unexpected error: $msg"
     try { Set-NodeState -Branch $branch -Fields @{ phase = 'error'; wtPath = '' } } catch { }
-    try { Notify-Pr -Node $Node -Message "unexpected error while merging '$source' into '$branch': $msg. Branch left unchanged; other branches continued." } catch { }
+    try {
+        if ([string]$script:syncMode -ne 'prefix-only' -and -not (Test-ReleasePrefix -Name $branch)) {
+            Notify-Pr -Node $Node -Message "unexpected error while merging '$source' into '$branch': $msg. Branch left unchanged; other branches continued."
+        } else {
+            Write-Log -Label 'comment-skipped-prefix-only' -Object @{ branch = $branch; message = 'error' }
+        }
+    } catch { }
 }
 
 function Invoke-SyncNodeWave {
@@ -3312,9 +3456,12 @@ try {
                 $cfg = $raw | ConvertFrom-Json
                 if ($cfg.PSObject.Properties['paused'])        { $paused = [bool]$cfg.paused }
                 if ($cfg.PSObject.Properties['exclude'])       { $exclude = @($cfg.exclude) }
-                if ($cfg.PSObject.Properties['skipPrefixes'])  { $script:skipPrefixes = @($cfg.skipPrefixes) }
+                if ($cfg.PSObject.Properties['excludePatterns']) { $script:excludePatterns = @($cfg.excludePatterns) }
+                if ($cfg.PSObject.Properties['excludePRs'])    { $script:excludePRs = @($cfg.excludePRs) }
+             if ($cfg.PSObject.Properties['skipPrefixes'])  { $script:skipPrefixes = @($cfg.skipPrefixes) }
                 if ($cfg.PSObject.Properties['targets'])       { $script:targets = @($cfg.targets) }
                 if ($cfg.PSObject.Properties['allowBranchRelation']) { $script:allowBranchRelation = [bool]$cfg.allowBranchRelation }
+                if ($cfg.PSObject.Properties['syncMode'])      { $script:syncMode = [string]$cfg.syncMode }
                 if ($cfg.PSObject.Properties['testCommand'])   { if ($cfg.testCommand) { $script:testCmd = [string]$cfg.testCommand } }
                 if ($cfg.PSObject.Properties['useTestCommand']) { $script:useTestCommand = [bool]$cfg.useTestCommand }
                 if ($cfg.PSObject.Properties['dryRun'])        { $cfgDryRun = [bool]$cfg.dryRun }
@@ -3333,6 +3480,7 @@ try {
                 if ($cfg.PSObject.Properties['reportTitle'])   { if ($cfg.reportTitle) { $script:reportTitle = [string]$cfg.reportTitle } }
                 if ($cfg.PSObject.Properties['reportHistory']) { $script:reportHistory = [int]$cfg.reportHistory }
                 if ($cfg.PSObject.Properties['reportFile'])    { if ($cfg.reportFile) { $script:reportFile = [string]$cfg.reportFile } }
+                if ($cfg.PSObject.Properties['reportDateWise']) { $script:reportDateWise = [bool]$cfg.reportDateWise }
                 if ($cfg.PSObject.Properties['sessionReportFile']) {
                     # null or empty string disables the append-only session report
                     if ($cfg.sessionReportFile) { $script:sessionReportFile = [string]$cfg.sessionReportFile }
@@ -3367,6 +3515,47 @@ try {
     $envSec = 0
     if ([int]::TryParse([string]$env:BRANCH_SYNC_MERGE_TIMEOUT_SEC, [ref]$envSec) -and $envSec -gt 0) { $script:mergeTimeoutSec = $envSec }
     Write-Host ("branch-sync:timeouts test={0}s merge={1}s" -f $script:testTimeoutSec, $script:mergeTimeoutSec)
+
+    # Load exclusion files
+    $fileExcludeBranches = Read-ExclusionFile -FileName 'exclude-branches.txt'
+    $fileExcludePRs = Read-ExclusionFile -FileName 'exclude-prs.txt'
+    
+    # Merge file-based exclusions with config-based exclusions
+    foreach ($item in $fileExcludeBranches) {
+      if ($item -match '[*?]') {
+            # Wildcard pattern
+            if ($script:excludePatterns -notcontains $item) {
+                $script:excludePatterns += $item
+            }
+        } else {
+            # Exact name
+            if ($exclude -notcontains $item) {
+                $exclude += $item
+            }
+        }
+    }
+    # Test-BranchExcluded reads this script-scoped list; copy config/file exact names into it.
+    $script:exclude = @($exclude | Select-Object -Unique)
+    
+    # Parse PR numbers from file
+    foreach ($item in $fileExcludePRs) {
+        $num = 0
+        if ([int]::TryParse($item, [ref]$num) -and $num -gt 0) {
+            if ($script:excludePRs -notcontains $num) {
+                $script:excludePRs += $num
+            }
+        }
+    }
+    
+    if ($exclude.Count -gt 0) {
+        Write-Host "branch-sync:exclude-branches=$($exclude -join ', ')"
+    }
+    if ($script:excludePatterns.Count -gt 0) {
+        Write-Host "branch-sync:exclude-patterns=$($script:excludePatterns -join ', ')"
+    }
+    if ($script:excludePRs.Count -gt 0) {
+        Write-Host "branch-sync:exclude-prs=$($script:excludePRs -join ', ')"
+    }
 
     if ([string]::IsNullOrWhiteSpace($script:mainBranch)) {
         $script:mainBranch = Resolve-DefaultBranch
@@ -3449,6 +3638,19 @@ try {
         return "$stamp$short$mode"
     }
 
+    function Get-DateWiseReportPath {
+        param([string]$BaseReportFile)
+        $now = Get-Date
+        $dateFolder = $now.ToUniversalTime().ToString('yyyy-MM-dd')
+        $timestamp = $now.ToUniversalTime().ToString('HH-mm-ss')
+        $baseDir = Split-Path -Parent $BaseReportFile
+        $baseName = [System.IO.Path]::GetFileNameWithoutExtension($BaseReportFile)
+        $ext = [System.IO.Path]::GetExtension($BaseReportFile)
+        $reportDir = Join-Path $baseDir "reports\$dateFolder"
+        New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+        return (Join-Path $reportDir "$baseName-$timestamp$ext")
+    }
+
     function Get-ReportIssueNumber {
         $q = "repo:$script:repoFullName state:open in:title `"$script:reportTitle`""
         $res = Invoke-GithubApiJson -Path "search/issues?q=$([uri]::EscapeDataString($q))"
@@ -3520,11 +3722,29 @@ try {
             if (-not [string]::IsNullOrWhiteSpace($reportDir)) {
                 New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
             }
+            
             $runBlock = @(
                 $runId,
                 '',
                 ($summaryMarkdown -join "`n")
             ) -join "`n"
+            
+            if ($script:reportDateWise) {
+                # Date-wise report: save to reports/YYYY-MM-DD/report-HH-MM-SS.md
+                $dateWisePath = Get-DateWiseReportPath -BaseReportFile $script:reportFile
+                $bodyText = @(
+                    "## $script:reportTitle",
+                    '',
+                    "Run at: $runId",
+                    '',
+                    ($summaryMarkdown -join "`n"),
+                    ''
+                ) -join "`n"
+                Set-Content -LiteralPath $dateWisePath -Value $bodyText -Encoding utf8
+                Write-Host "branch-sync:report=date-wise ($dateWisePath)"
+                return
+            }
+            
             $oldRuns = @()
             if (Test-Path -LiteralPath $script:reportFile) {
                 $existingBody = Get-Content -LiteralPath $script:reportFile -Raw
@@ -3611,12 +3831,26 @@ try {
 
     # Test hook: BRANCH_SYNC_OFFLINE=1 skips every GitHub call (repo lookup, token, PR and branch
     # listing). It needs "targets" in the config, which supplies the plan instead.
+    # Determine sync mode (pr-only, prefix-only, both). Defined here because the offline
+    # branch-list fallback below needs it before the discovery section runs.
+    $mode = ([string]$script:syncMode).Trim().ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($mode)) { $mode = 'pr-only' }
+    if ($mode -notin @('pr-only', 'prefix-only', 'both')) {
+        throw "Invalid syncMode '$mode'. Use 'pr-only', 'prefix-only', or 'both'."
+    }
+    # Keep helper functions consistent with the normalized mode used for discovery.
+    $script:syncMode = $mode
+    Write-Host ("branch-sync:syncMode={0}; releasePrefix={1}; allowBranchRelation={2}" -f $mode, $script:releasePrefix, $script:allowBranchRelation)
+
     $offline = ([string]$env:BRANCH_SYNC_OFFLINE -match '^(1|true|yes)$')
     if ($offline) {
-        if (@($script:targets).Count -eq 0) { throw 'BRANCH_SYNC_OFFLINE needs "targets" in config/branch-sync.json.' }
+        # Prefix/ancestry discovery needs no GitHub data, so it may run without targets.
+        $offlineNeedsTargets = (@($script:targets).Count -eq 0) -and
+            ($mode -notin @('prefix-only', 'both'))
+        if ($offlineNeedsTargets) { throw 'BRANCH_SYNC_OFFLINE needs "targets" in config/branch-sync.json (or syncMode prefix-only/both).' }
         $script:skipComments = $true
         $script:repoFullName = 'offline/offline'
-        Write-Host 'branch-sync:mode=offline-test (no GitHub calls; plan comes from config targets)'
+        Write-Host 'branch-sync:mode=offline-test (no GitHub calls; plan comes from config targets or prefix discovery)'
     }
     else {
         $script:repoFullName = Resolve-RepoFullName
@@ -3647,73 +3881,263 @@ try {
         exit 1
     }
 
+    # Keep the complete open-PR list for mode-specific filtering. Prefix-only does not
+    # build a PR sync tree, but branches involved in any open PR must still be excluded.
+    $allOpenPrs = @($prs)
+
+    # Prefix-only must know about every open PR, including PRs whose head comes
+    # from a fork. If a same-named local branch exists, it must not be processed
+    # as a standalone prefix branch while an open PR uses that branch name.
+    $allOpenPrHeads = @(
+        $allOpenPrs |
+            ForEach-Object { [string]$_.HeadRefName } |
+            Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }
+    )
+    $allOpenPrBases = @(
+        $allOpenPrs |
+            ForEach-Object { [string]$_.BaseRefName } |
+            Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }
+    )
+    $allOpenPrLinkedBranches = @(
+        @($allOpenPrHeads) + @($allOpenPrBases)
+    ) | Where-Object { [string]$_ -ne $script:mainBranch } | Select-Object -Unique
+
+    Write-Host "branch-sync:open-pr-count=$($allOpenPrs.Count)"
+    if ($allOpenPrs.Count -gt 0) {
+        $openPrDescriptions = @($allOpenPrs | ForEach-Object {
+            "#$($_.Number) $($_.HeadRefName) -> $($_.BaseRefName)"
+        })
+        Write-Host ("branch-sync:open-pr-branches=" + ($openPrDescriptions -join '; '))
+    }
+
     $prChildren    = @{}   # parent -> @{ Branch; Number }
-    $releasePrs    = @()   # PRs whose base is main (@{ Branch; Number })
+    $releasePrs    = @()   # PR heads targeting mainBranch
     $forkBranches  = @()
 
-    foreach ($pr in $prs) {
-        $head = [string]$pr.headRefName
-        $base = [string]$pr.baseRefName
-        if (-not $head) {
-            continue
-        }
-        if ($pr.isCrossRepository) {
-            [void]$forkBranches.Add("$head -> $base")
-            continue
-        }
-        if ($base -eq $script:mainBranch) {
-            $releasePrs += @{ Branch = $head; Number = [int]$pr.number; CreatedAt = $pr.createdAt }
-        }
-        elseif ($head -ne $base) {
-            $isBaseNameOk = $script:allowBranchRelation -or ($base -clike "$($script:releasePrefix)*")
-            if ($isBaseNameOk) {
-                if (-not $prChildren.ContainsKey($base)) { $prChildren[$base] = @() }
-                $prChildren[$base] += @{ Branch = $head; Number = [int]$pr.number; CreatedAt = $pr.createdAt }
+    if ($mode -ne 'prefix-only') {
+        foreach ($pr in $allOpenPrs) {
+            $head = [string]$pr.headRefName
+            $base = [string]$pr.baseRefName
+            $prNum = [int]$pr.number
+            if (-not $head) {
+                continue
+            }
+            # Skip excluded PRs
+            if (Test-PRExcluded -PrNumber $prNum) {
+                Write-Log -Label 'pr-excluded' -Object @{ number = $prNum; head = $head; base = $base }
+                continue
+            }
+            # Skip excluded branches
+            if (Test-BranchExcluded -BranchName $head) {
+                Write-Log -Label 'branch-excluded-in-pr' -Object @{ branch = $head; pr = $prNum }
+                continue
+            }
+            if ($pr.isCrossRepository) {
+                [void]$forkBranches.Add("$head -> $base")
+                continue
+            }
+            if ($base -eq $script:mainBranch) {
+                $releasePrs += @{ Branch = $head; Number = $prNum; CreatedAt = $pr.createdAt }
+            }
+            elseif ($head -ne $base) {
+                $isBaseNameOk = $script:allowBranchRelation -or (Test-ReleasePrefix -Name $base)
+                if ($isBaseNameOk) {
+                    if (-not $prChildren.ContainsKey($base)) { $prChildren[$base] = @() }
+                    $prChildren[$base] += @{ Branch = $head; Number = $prNum; CreatedAt = $pr.createdAt }
+                }
             }
         }
     }
 
     Write-Step "Discover branches"
-    if ($offline) { $branchItems = @() } else { $branchItems = Get-AllPages -Path 'branches' }
-    $allBranches = @($branchItems | ForEach-Object { $_.name })
-
-    $releaseWord = [regex]::Escape($script:releasePrefix)
-
-    if (-not $script:allowBranchRelation) {
-        $releases = @($allBranches | Where-Object {
-                ($_ -clike "$($script:releasePrefix)*") -and (-not (Test-SkipPrefix -Name $_)) -and ($_ -notin $exclude)
-            })
+    if ($offline) {
+        # Offline: list remote branches from git instead of the GitHub API. No branch
+        # names are supplied by the test - discovery works purely from what the remote has.
+        $allBranches = @()
+        if (($mode -eq 'prefix-only' -or $mode -eq 'both') -or @($script:targets).Count -eq 0) {
+            $offlineWorkDir = Initialize-Workspace
+            $refLines = @(Invoke-Git -ArgList @('for-each-ref', '--format=%(refname:short)', 'refs/remotes/origin') -Dir $offlineWorkDir -MustSucceed $false)
+            $allBranches = @($refLines | ForEach-Object { ([string]$_).Trim() -replace '^origin/', '' } | Where-Object { $_ -and $_ -ne 'HEAD' } | Select-Object -Unique)
+        }
     }
-    else {
-        # Branch-name-agnostic mode: relations come from the PR graph. Names are
-        # ignored. Only a branch with an open PR into mainBranch can be a root.
-        # Descendants are then followed recursively from open PRs into that root.
-        # This prevents an unrelated PR tree elsewhere in the repository from
-        # receiving mainBranch updates.
-        $candidateParents = @($releasePrs | ForEach-Object { $_.Branch })
-        $releases = @($allBranches | Where-Object {
-                ($_ -in $candidateParents) -and (-not (Test-SkipPrefix -Name $_)) -and ($_ -notin $exclude)
-            })
+    else { $branchItems = Get-AllPages -Path 'branches'; $allBranches = @($branchItems | ForEach-Object { $_.name }) }
+
+    $releaseWord = [regex]::Escape((Get-ReleasePrefixBase))
+
+    $prBasedReleases = @()
+    $prefixBasedReleases = @()
+    $allPrefixMatches = @()
+
+    # Discover every branch matching the configured prefix. This raw list is used for
+    # ancestry checks; it is not automatically the final set of standalone prefix branches.
+    if ($mode -eq 'prefix-only' -or $mode -eq 'both') {
+        $allPrefixMatches = @($allBranches | Where-Object {
+            (Test-ReleasePrefix -Name $_) -and
+            (-not (Test-SkipPrefix -Name $_)) -and
+            (-not (Test-BranchExcluded -BranchName $_))
+        })
+        $script:discoveredPrefixBranches = $allPrefixMatches
+        Write-Host "branch-sync:prefix-discovery=$($allPrefixMatches.Count) branches match prefix '$($script:releasePrefix)'"
     }
-    $childBranches = @($prChildren.Values | ForEach-Object { $_ } | ForEach-Object { $_.Branch } | Select-Object -Unique)
+
+    # Any branch participating in an open PR is reserved for PR handling (or left alone
+    # if that PR is excluded); never reclassify it as a standalone prefix branch.
+    if ($mode -eq 'prefix-only') {
+        # Prefix-only must not sync any branch that participates in an open PR, even if
+        # that branch matches the prefix. Also exclude prefix descendants of such branches
+        # so a child is not accidentally reclassified as a standalone root.
+        # Base branches belong to this repository even when the PR head is in a fork.
+        # Include PR-linked remote branches when resolving ancestry,
+        # not just prefix branches. This also prevents a prefix child under a non-prefix
+        # PR branch from being incorrectly reclassified as an independent root.
+        $prLinkedAncestryBranches = @(
+            @($allOpenPrHeads) + @($allOpenPrBases)
+        ) | Where-Object {
+            -not [string]::IsNullOrWhiteSpace([string]$_) -and
+            ([string]$_ -ne $script:mainBranch) -and
+            ([string]$_ -in $allBranches)
+        } | Select-Object -Unique
+        $allPrefixAncestryInput = @(
+            @($allPrefixMatches) + @($prLinkedAncestryBranches)
+        ) | Select-Object -Unique
+
+        $allPrefixAncestry = @{}
+        if (@($allPrefixAncestryInput).Count -gt 1) {
+            $allPrefixAncestry = Get-AncestryChildMap -Branches $allPrefixAncestryInput
+        }
+
+        # Mark all PR-linked branches and descendants in the ancestry map. Only matching
+        # prefix branches are reported as skipped; non-prefix names are just ancestry anchors.
+        $blockedPrefixBranches = @{}
+        $queue = New-Object System.Collections.Queue
+        foreach ($branch in $prLinkedAncestryBranches) {
+            $branchName = [string]$branch
+            if (-not $blockedPrefixBranches.ContainsKey($branchName)) {
+                $blockedPrefixBranches[$branchName] = 'branch is head or base of an open PR'
+                $queue.Enqueue($branchName)
+            }
+        }
+        while ($queue.Count -gt 0) {
+            $parent = [string]$queue.Dequeue()
+            foreach ($child in @($allPrefixAncestry[$parent])) {
+                $childName = [string]$child
+                if (-not $blockedPrefixBranches.ContainsKey($childName)) {
+                    $blockedPrefixBranches[$childName] = "descendant of PR-linked branch '$parent'"
+                    $queue.Enqueue($childName)
+                }
+            }
+        }
+
+        foreach ($branch in $allPrefixMatches) {
+            $branchName = [string]$branch
+            if (-not $blockedPrefixBranches.ContainsKey($branchName)) { continue }
+            $reason = [string]$blockedPrefixBranches[$branchName]
+            Write-Host "branch-sync:prefix-only-skipped=$branchName; reason=$reason"
+            Write-Log -Label 'prefix-only-skip-pr-tree' -Object @{ branch = $branchName; reason = $reason }
+            [void]$script:state.skipped.Add($branchName)
+            Add-BranchResult -Branch $branchName -Source 'prefix' -Action 'skip' -Reason $reason
+        }
+        $prefixBasedReleases = @($allPrefixMatches | Where-Object {
+            -not $blockedPrefixBranches.ContainsKey([string]$_)
+        })
+        Write-Host "branch-sync:prefix-only-eligible=$($prefixBasedReleases.Count) standalone branch(es)"
+    }
+    elseif ($mode -eq 'both') {
+        # PR-related branches are handled by PR discovery. Do not re-add any branch
+        # participating in an open PR as a standalone prefix candidate—even when its PR
+        # is excluded or filtered from the current PR tree. This prevents bypassing PR logic.
+        $prefixBasedReleases = @($allPrefixMatches | Where-Object { $_ -notin $allOpenPrLinkedBranches })
+        $prLinkedPrefixCount = @($allPrefixMatches).Count - @($prefixBasedReleases).Count
+        Write-Host "branch-sync:prefix-without-pr=$($prefixBasedReleases.Count); prefix-linked-to-open-pr=$prLinkedPrefixCount"
+    }
+
+    if ($mode -eq 'pr-only' -or $mode -eq 'both') {
+        # A PR-related tree can start from either a branch with an open PR into mainBranch,
+        # or a branch targeted by an open child PR. The latter may not have its own PR to
+        # mainBranch, but it is still a parent branch in an active PR tree.
+        $candidateParents = @(
+            @($releasePrs | ForEach-Object { [string]$_.Branch }) +
+            @($prChildren.Keys | ForEach-Object { [string]$_ })
+        ) | Select-Object -Unique
+
+        if ($script:allowBranchRelation) {
+            $prBasedReleases = @($allBranches | Where-Object {
+                ($_ -in $candidateParents) -and
+                ($_ -ne $script:mainBranch) -and
+                (-not (Test-SkipPrefix -Name $_)) -and
+                (-not (Test-BranchExcluded -BranchName $_))
+            })
+        }
+        else {
+            # When name-based relation checking is enabled, PR-related root candidates
+            # must also match releasePrefix. Prefix matching alone is never enough in pr-only.
+            $prBasedReleases = @($allBranches | Where-Object {
+                ($_ -in $candidateParents) -and
+                (Test-ReleasePrefix -Name $_) -and
+                ($_ -ne $script:mainBranch) -and
+                (-not (Test-SkipPrefix -Name $_)) -and
+                (-not (Test-BranchExcluded -BranchName $_))
+            })
+        }
+        Write-Host "branch-sync:pr-discovery=$($prBasedReleases.Count) PR-related parent candidate(s)"
+    }
+
+    # Combine PR-related roots and standalone prefix roots, removing duplicates.
+    $releases = @(($prBasedReleases + $prefixBasedReleases) | Select-Object -Unique)
+    $childBranches = @($prChildren.Values | ForEach-Object { $_ } | ForEach-Object { [string]$_.Branch } | Select-Object -Unique)
     $releases = @($releases | Where-Object { $_ -ne $script:mainBranch -and $_ -notin $childBranches } | Sort-Object)
+
+    # Infer git-ancestry relationships for prefix branches. In both mode the ancestry check
+    # uses all matching prefix branches so a no-PR child can remain under its PR-related
+    # parent. However, an explicit PR relationship always wins over inferred ancestry.
+    if (($mode -eq 'prefix-only' -or $mode -eq 'both') -and @($prefixBasedReleases).Count -gt 0) {
+        if ($mode -eq 'both') {
+            $ancestryInput = $allPrefixMatches
+        }
+        else {
+            $ancestryInput = $prefixBasedReleases
+        }
+        $ancestryChildren = @{}
+        if (@($ancestryInput).Count -gt 1) {
+            $ancestryChildren = Get-AncestryChildMap -Branches $ancestryInput
+        }
+
+        $ancestryChildNames = @()
+        foreach ($parent in $ancestryChildren.Keys) {
+            foreach ($child in @($ancestryChildren[$parent])) {
+                $childName = [string]$child
+                if ($mode -eq 'both' -and $childName -in $allOpenPrLinkedBranches) {
+                    continue
+                }
+                if (-not $prChildren.ContainsKey([string]$parent)) { $prChildren[[string]$parent] = @() }
+                $already = @($prChildren[[string]$parent] | Where-Object { [string]$_.Branch -eq $childName })
+                if ($already.Count -eq 0) {
+                    $prChildren[[string]$parent] += @{ Branch = $childName; Number = 0; CreatedAt = '' }
+                    $ancestryChildNames += $childName
+                }
+            }
+        }
+        $ancestryChildNames = @($ancestryChildNames | Select-Object -Unique)
+        $releases = @($releases | Where-Object { $ancestryChildNames -notcontains [string]$_ })
+        Write-Host "branch-sync:ancestry-discovery=$($ancestryChildren.Count) parent(s) checked from git history"
+    }
 
     if (-not $script:allowBranchRelation) {
         foreach ($br in $allBranches) {
-            if (($br -cmatch $releaseWord) -and ($br -cnotlike "$($script:releasePrefix)*") -and (-not (Test-SkipPrefix -Name $br)) -and ($br -notin $exclude)) {
+            if (($br -cmatch $releaseWord) -and (-not (Test-ReleasePrefix -Name $br)) -and (-not (Test-SkipPrefix -Name $br)) -and (-not (Test-BranchExcluded -BranchName $br))) {
                 [void]$script:state.nameWarnings.Add($br)
-                Write-Log -Label 'name-warning' -Object @{ branch = $br }
+           Write-Log -Label 'name-warning' -Object @{ branch = $br }
             }
         }
     }
 
-    if (-not $script:allowBranchRelation) {
-        foreach ($pr in $prs) {
+    if ($mode -ne 'prefix-only' -and -not $script:allowBranchRelation) {
+        foreach ($pr in $allOpenPrs) {
             if ($pr.isCrossRepository) { continue }
             $head = [string]$pr.headRefName
             $base = [string]$pr.baseRefName
             if ($base -ne $script:mainBranch) { continue }
-            if ($head -clike "$($script:releasePrefix)*") { continue }
+            if (Test-ReleasePrefix -Name $head) { continue }
             if (Test-SkipPrefix -Name $head) { continue }
             [void]$script:state.wrongBase.Add(@{ branch = $head; base = $base })
             Write-Log -Label 'wrong-base' -Object @{ branch = $head; base = $base }
@@ -3738,16 +4162,22 @@ try {
         $children = @(New-BranchTreeChildren -Parent $rel -ChildrenByParent $prChildren)
         $relPr = @($releasePrs | Where-Object { $_.Branch -eq $rel }) | Select-Object -First 1
         $hasRelPr = $null -ne $relPr
-        if (($children.Count -gt 0) -or $hasRelPr) {
+        # A branch found by prefix (or listed explicitly) is in progress by definition:
+        # it does not need an open PR or any child to be synced. The PR/child test only
+        # filters PR-graph candidates, which is how this condition started out.
+        $isPrefixRelease = ($mode -eq 'prefix-only' -or $mode -eq 'both') -and (Test-ReleasePrefix -Name $rel)
+        if (($children.Count -gt 0) -or $hasRelPr -or $isPrefixRelease) {
             $ts = @()
-            if ($relPr -and $relPr.CreatedAt) { $ts += [datetime]$relPr.CreatedAt }
+            if ($relPr -and $relPr.CreatedAt -and $mode -ne 'prefix-only') { $ts += [datetime]$relPr.CreatedAt }
             foreach ($c in @($children)) {
-                if ($c.CreatedAt) { $ts += [datetime]$c.CreatedAt }
+                if ($c.CreatedAt -and $mode -ne 'prefix-only') { $ts += [datetime]$c.CreatedAt }
             }
             $created = if ($ts.Count -gt 0) { ($ts | Measure-Object -Minimum).Minimum } else { [datetime]::MinValue }
+            $planPrNum = 0
+            if ($mode -ne 'prefix-only' -and $relPr) { $planPrNum = [int]$relPr.Number }
             $plan += @{
                 Release   = $rel
-                PrNumber  = if ($relPr) { [int]$relPr.Number } else { 0 }
+                PrNumber  = $planPrNum
                 CreatedAt = $created
                 Children  = $children
             }
@@ -3757,16 +4187,14 @@ try {
     $plan = @($plan | Sort-Object { $_.CreatedAt })
 
     # --- manual targets override (testing / no-PR environments) ---------------
-    # When 'targets' is set in config, the plan comes ONLY from that list.
-    # Real PR-derived discovery is ignored, so real PRs are never touched.
-    # Children get PR number 0, so the script merges and pushes them directly
-    # with no PR to comment on.
-    #
-    # Two supported shapes:
-    #   Explicit : [ { "release": "R", "children": ["A", "B"] }, ... ]
-    #   Flat     : [ "R", "A", "B" ]   (relationships inferred from git history)
+    # Manual targets remain supported for pr-only/both test runs. Prefix-only must
+    # use automatic discovery so a stale targets list cannot bypass PR exclusions.
 
-    if (@($script:targets).Count -gt 0) {
+    if ($mode -eq 'prefix-only' -and @($script:targets).Count -gt 0) {
+        Write-Host "::warning::syncMode=prefix-only ignores config targets and uses prefix/PR-exclusion discovery instead."
+    }
+
+    if (@($script:targets).Count -gt 0 -and $mode -ne 'prefix-only') {
         $flatNames = @(@($script:targets) | Where-Object { $_ -is [string] })
         if ($flatNames.Count -gt 0) {
             Write-Host "branch-sync:targets=flat-list (relationships inferred from git history; real PR discovery ignored)"
@@ -3838,9 +4266,25 @@ try {
     }
 
     foreach ($rel in $plan) {
+        if ($mode -eq 'prefix-only') {
+            $rel.PrNumber = 0
+            if ($rel.Children) {
+                for ($ci = 0; $ci -lt $rel.Children.Count; $ci++) {
+                    $rel.Children[$ci].Number = 0
+                }
+            }
+        }
         Set-BranchTreeMetadata -Children @($rel.Children) -Parent $rel.Release -ChildrenByParent $prChildren
     }
 
+    if ($mode -eq 'prefix-only') {
+        foreach ($p in $plan) {
+            $p.PrNumber = 0
+            if ($p.Children) {
+                foreach ($c in $p.Children) { $c.Number = 0 }
+            }
+        }
+    }
     Write-Log -Label 'plan' -Object @{
         releases = @($plan | ForEach-Object {
                 @{
