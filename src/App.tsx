@@ -1,7 +1,7 @@
 import "./App.css";
 
 function App() {
-  return <>This is after demo discussion</>;
+  return <>sync branches</>;
 }
 
 export default App;
