@@ -663,6 +663,21 @@ function Get-OpenPrs {
         })
 }
 
+function Get-ClosedPrsForHead {
+    # Closed (including merged) PRs whose head is $Branch in this repository.
+    param([string]$Branch)
+    $owner = ([string]$script:repoFullName).Split('/')[0]
+    $head = [uri]::EscapeDataString("${owner}:$Branch")
+    $items = Get-AllPages -Path "pulls?state=closed&head=$head"
+    return @($items | Where-Object { [string]$_.head.ref -eq $Branch } | ForEach-Object {
+            [pscustomobject]@{
+                Number      = [int]$_.number
+                BaseRefName = [string]$_.base.ref
+                Merged      = -not [string]::IsNullOrWhiteSpace([string]$_.merged_at)
+            }
+        })
+}
+
 function Add-PrComment {
     param(
         [int]$PrNumber,
@@ -4078,6 +4093,47 @@ try {
                 (-not (Test-SkipPrefix -Name $_)) -and
                 (-not (Test-BranchExcluded -BranchName $_))
             })
+        }
+
+        # A candidate without its own open PR is only here because an open child PR targets it.
+        # If that branch's own PR was closed or merged, it is finished work: do not sync it, nor
+        # the PR tree under it. A branch that never had a PR (a plain parent branch) is kept.
+        if (-not $offline) {
+            $openSameRepoHeads = @($allOpenPrs | Where-Object { -not $_.IsCrossRepository } | ForEach-Object { [string]$_.HeadRefName })
+            $keptPrReleases = @()
+            foreach ($cand in @($prBasedReleases)) {
+                $candName = [string]$cand
+                if ($candName -in $openSameRepoHeads) { $keptPrReleases += $candName; continue }
+                $reason = $null
+                try {
+                    $closedPrs = @(Get-ClosedPrsForHead -Branch $candName)
+                    if ($closedPrs.Count -gt 0) {
+                        $last = $closedPrs | Sort-Object { $_.Number } -Descending | Select-Object -First 1
+                        $how = if ($last.Merged) { 'merged' } else { 'closed' }
+                        $reason = "its PR #$($last.Number) into '$($last.BaseRefName)' is $how (no open PR for this branch)"
+                    }
+                }
+                catch {
+                    $reason = "could not check whether its PR is closed ($($_.Exception.Message)); skipped to be safe"
+                }
+                if (-not $reason) { $keptPrReleases += $candName; continue }
+
+                Write-Host "branch-sync:closed-pr-skipped=$candName; reason=$reason"
+                Write-Log -Label 'closed-pr-skip' -Object @{ branch = $candName; reason = $reason }
+                [void]$script:state.skipped.Add($candName)
+                Add-BranchResult -Branch $candName -Source $script:mainBranch -Action 'skip' -Reason $reason
+                $stack = New-Object System.Collections.Stack
+                foreach ($c in @(New-BranchTreeChildren -Parent $candName -ChildrenByParent $prChildren)) { $stack.Push($c) }
+                while ($stack.Count -gt 0) {
+                    $c = $stack.Pop()
+                    $childReason = "parent branch '$candName' was skipped: $reason"
+                    Write-Host "branch-sync:closed-pr-skipped=$($c.Branch); reason=$childReason"
+                    [void]$script:state.skipped.Add([string]$c.Branch)
+                    Add-BranchResult -Branch ([string]$c.Branch) -Source $candName -Action 'skip' -Reason $childReason
+                    foreach ($g in @($c.Children)) { $stack.Push($g) }
+                }
+            }
+            $prBasedReleases = @($keptPrReleases)
         }
         Write-Host "branch-sync:pr-discovery=$($prBasedReleases.Count) PR-related parent candidate(s)"
     }
