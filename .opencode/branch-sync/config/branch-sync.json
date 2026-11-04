@@ -23,7 +23,7 @@
   "reportTitle": "Branch Sync Report",
   "reportHistory": 20,
   "reportFile": "branch-sync-report.md",
-  "reportDateWise": false,
+  "reportDateWise": true,
   "sessionReportFile": "",
   "workspace": null,
   "nodeModulesCache": null,
