@@ -203,7 +203,9 @@ function New-TestEnv {
     New-Br 'A2' 'Release_A' $a2Files
     New-Br 'Release_B' 'main' $releaseBFiles
     New-Br 'B1' 'Release_B' $b1Files
-    New-Br 'Release_C' 'main' @{ 'release-c.txt' = "release c`n"; 'shared.txt' = "line1`nline2-C`nline3`n" }
+    # Release_C edits the line next to main's edit: Git reports a conflict, but no line was changed
+    # on both sides, so branch-sync can merge it without losing either change.
+    New-Br 'Release_C' 'main' @{ 'release-c.txt' = "release c`n"; 'shared.txt' = "line1`nline2`nline3-C`n" }
 
     # "an approved PR was merged into main": main moves on (touches shared.txt -> Release_C conflicts)
     Invoke-G $r @('checkout', '-q', 'main') | Out-Null
@@ -588,26 +590,22 @@ $Scenarios['tsx-conflicts-two-parents-three-children'] = {
         Assert-That (Test-Contains $e $pair[0] $pair[1]) "$($pair[1]) was created from its parent and is behind its latest tip"
     }
 
+    # Every parent changed the same TSX line as main: picking a side would drop someone's change,
+    # so nothing is resolved, every branch stays as it was, and each conflict is logged.
     $run = Invoke-Sync $e
-    Assert-That ($run.ExitCode -eq 0) "conflicting TSX branch tree sync exited 0 (got $($run.ExitCode))"
-    foreach ($pair in @(@('main', 'Release_A'), @('main', 'Release_B'), @('Release_A', 'A1'), @('Release_A', 'A2'), @('Release_B', 'B1'))) {
-        Assert-That (Test-Contains $e $pair[0] $pair[1]) "$($pair[1]) contains updated parent $($pair[0])"
-    }
-    foreach ($merge in @(
-        "main' into 'Release_A'",
-        "main' into 'Release_B'",
-        "Release_A' into 'A1'",
-        "Release_A' into 'A2'",
-        "Release_B' into 'B1'"
-    )) {
+    Assert-That ($run.ExitCode -eq 7) "same-line conflicts end the run red (exit $($run.ExitCode))"
+    foreach ($merge in @("main' into 'Release_A'", "main' into 'Release_B'")) {
         Assert-That ($run.Output.Contains("merge conflict while merging '$merge")) "a TSX conflict was encountered for $merge"
     }
     foreach ($branch in 'Release_A', 'Release_B', 'A1', 'A2', 'B1') {
-        $tsx = (Invoke-G $e.Remote @('show', "refs/heads/${branch}:src/components/BranchConflict.tsx")) -join "`n"
-        Assert-That ($tsx -match 'main-update') "$branch resolved TSX uses incoming main update"
-        Assert-That (($tsx -notmatch '<<<<<<<|=======|>>>>>>>')) "$branch TSX has no unresolved conflict markers"
-        Assert-That ((Get-PushCount $e $branch) -eq 1) "$branch was pushed exactly once in the isolated remote"
+        Assert-That ((Get-Tip $e $branch) -eq $e.Tips[$branch]) "$branch left unchanged"
+        Assert-That ((Get-PushCount $e $branch) -eq 0) "$branch was not pushed"
     }
+    $logs = @(Get-ChildItem -LiteralPath (Join-Path $e.Repo '.opencode\branch-sync\conflict-logs') -Recurse -File -Filter 'conflicts-*.log' -ErrorAction SilentlyContinue)
+    Assert-That ($logs.Count -ge 1) 'a date-wise conflict log was written'
+    $log = ($logs | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n"
+    Assert-That ($log.Contains('CONFLICT NOT RESOLVED') -and $log.Contains('BranchConflict.tsx')) 'log names the unresolved TSX file'
+    Assert-That ($log.Contains("'parent-a'") -and $log.Contains("'main-update'")) 'log shows both sides of the conflicting line'
     Assert-That ((Get-Tip $e 'main') -eq $e.Tips['main']) 'main was not modified'
     Assert-That ((Get-PushCount $e 'main') -eq 0) 'nothing was pushed to main'
     Assert-Clean $e
@@ -846,6 +844,7 @@ $Scenarios['conflict-resume-while-resolving'] = {
     Assert-That (Test-Contains $e 'main' 'Release_C') 'Release_C contains main after the resumed resolution'
     $shared = (Invoke-G $e.Remote @('show', 'refs/heads/Release_C:shared.txt')) -join "`n"
     Assert-That ($shared -notmatch '<<<<<<<|>>>>>>>') 'no conflict markers were pushed'
+    Assert-That (($shared -match 'line2-main') -and ($shared -match 'line3-C')) 'both the main change and the Release_C change were kept'
     Assert-That (Test-Contains $e 'Release_A' 'A1') 'other branches (A1) were synced too'
     Assert-Clean $e
 }
@@ -853,13 +852,14 @@ $Scenarios['conflict-resume-while-resolving'] = {
 $Scenarios['unresolved-conflict-logged-and-skipped'] = {
     $e = New-TestEnv 'conflict-skipped' -WithConflict
     $run = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_TEST_FORCE_UNRESOLVED = 'Release_C' }
-    $conflictLog = Join-Path $e.Repo '.opencode\branch-sync\branch-sync-conflicts.log'
+    $logDir = Join-Path $e.Repo ('.opencode\branch-sync\conflict-logs\' + (Get-Date -Format 'yyyy-MM-dd'))
     Assert-That ($run.ExitCode -eq 7) "run reports the unresolved conflict (exit $($run.ExitCode))"
     Assert-That ((Get-Tip $e 'Release_C') -eq $e.Tips['Release_C']) 'unresolved Release_C remains unchanged'
     Assert-That (Test-Contains $e 'main' 'Release_A') 'unrelated Release_A still synced'
     Assert-That (Test-Contains $e 'Release_A' 'A1') 'children of the successful release still synced'
-    Assert-That (Test-Path -LiteralPath $conflictLog) 'dedicated conflict log was created'
-    $log = Get-Content -LiteralPath $conflictLog -Raw
+    $logFiles = @(Get-ChildItem -LiteralPath $logDir -File -Filter 'conflicts-*.log' -ErrorAction SilentlyContinue)
+    Assert-That ($logFiles.Count -ge 1) "date-wise conflict log was created under conflict-logs\<today>"
+    $log = ($logFiles | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n"
     Assert-That ($log.Contains('Release_C') -and $log.Contains('shared.txt') -and $log.Contains('could not resolve automatically')) 'conflict log includes branch, file, and failure reason'
     Assert-That (-not $run.Output.Contains('How should')) 'no conflict-resolution popup was shown'
     Assert-Clean $e
@@ -874,6 +874,8 @@ $Scenarios['conflict-resume-after-resolved'] = {
     Assert-That ($r2.Output -match 'resume=reuse-merge Release_C') 'the resolved merge was reused'
     Assert-That (-not $r2.Output.Contains('How should')) 'you were NOT asked to resolve the same conflict again'
     Assert-That (Test-Contains $e 'main' 'Release_C') 'Release_C contains main'
+    $shared = (Invoke-G $e.Remote @('show', 'refs/heads/Release_C:shared.txt')) -join "`n"
+    Assert-That (($shared -match 'line2-main') -and ($shared -match 'line3-C')) 'both the main change and the Release_C change were kept'
     Assert-Clean $e
 }
 

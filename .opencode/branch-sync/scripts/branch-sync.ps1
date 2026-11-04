@@ -72,6 +72,7 @@ $script:reportEnabled = $true
     $script:sessionReportFile = 'branch-sync-session-report.md'
     $script:reportDateWise = $false
 $script:liveSummaryFile   = 'branch-sync-live-summary.md'
+$script:conflictLogPath   = $null
 $script:liveSummaryStatus = 'in-progress'
 $script:liveSummaryNote   = ''
 
@@ -1759,7 +1760,7 @@ function Ensure-LocalReportExcluded {
     # Initialize-Workspace call stashes them too. The restore then collides with the
     # report the script just wrote and the whole apply fails. .git/info/exclude is local
     # to .git and is never stashed, so the report files stay ignored throughout.
-    $names = @('recovery.json', 'recovery.json.tmp', 'run-state.json', 'run-state.json.tmp', 'run.lock')
+    $names = @('recovery.json', 'recovery.json.tmp', 'run-state.json', 'run-state.json.tmp', 'run.lock', 'conflict-logs/')
     foreach ($p in @($script:reportFile, $script:sessionReportFile, $script:liveSummaryFile)) {
         if ([string]::IsNullOrWhiteSpace($p)) { continue }
         $leaf = [System.IO.Path]::GetFileName($p)
@@ -2237,6 +2238,134 @@ function Undo-InProgressMerge {
     }
 }
 
+function Get-ConflictLogPath {
+    # One log per run, in a folder per day: conflict-logs/<YYYY-MM-DD>/conflicts-<HH-mm-ss>.log
+    if ([string]::IsNullOrWhiteSpace($script:conflictLogPath)) {
+        $now = Get-Date
+        $dir = Resolve-BranchSyncFilePath -Path (Join-Path 'conflict-logs' $now.ToString('yyyy-MM-dd'))
+        $script:conflictLogPath = Join-Path $dir ('conflicts-' + $now.ToString('HH-mm-ss') + '.log')
+    }
+    return $script:conflictLogPath
+}
+
+function Write-ConflictLog {
+    param([string]$Title, [string]$Source, [string]$Branch, [string[]]$Lines)
+    $path = Get-ConflictLogPath
+    $dir = Split-Path -Parent $path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    $entry = @(
+        ('=' * 78),
+        "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ssK')] $Title",
+        "Branch: $Branch",
+        "Source: $Source (merged into $Branch)"
+    ) + @($Lines) + @('')
+    Add-Content -LiteralPath $path -Value ($entry -join [Environment]::NewLine) -Encoding utf8
+    Write-Host "branch-sync:conflict-log=$path"
+}
+
+function Get-ConflictStatusCodes {
+    # Maps each path to its two-letter 'git status' code (UU, AA, UD, DU, AU, UA, DD) during a merge.
+    param([string]$WorkDir)
+    $codes = @{}
+    $out = Invoke-Git -ArgList @('-c', 'core.quotePath=false', 'status', '--porcelain', '--untracked-files=no') -Dir $WorkDir -MustSucceed $false
+    foreach ($line in @($out)) {
+        $s = [string]$line
+        if ($s.Length -lt 4) { continue }
+        $codes[$s.Substring(3).Trim().Trim('"')] = $s.Substring(0, 2)
+    }
+    return $codes
+}
+
+function Get-ConflictKindText {
+    param([string]$Code, [string]$Source, [string]$Branch)
+    switch ($Code) {
+        'UU' { return 'both sides changed this file' }
+        'AA' { return 'both sides added this file with different content' }
+        'UD' { return "'$Source' deleted this file; '$Branch' changed or renamed it" }
+        'DU' { return "'$Branch' deleted this file; '$Source' changed or renamed it" }
+        'AU' { return "exists only on '$Branch' after a rename or a file/folder name clash" }
+        'UA' { return "exists only on '$Source' after a rename or a file/folder name clash" }
+        'DD' { return 'both sides renamed this file, to different names' }
+        default { return 'conflict' }
+    }
+}
+
+function Get-ConflictHunkLines {
+    # Lists each conflicting block of a diff3-marked file: line number on the branch, and the
+    # branch / source / original text of that block.
+    param([string]$Text, [string]$Source, [string]$Branch)
+    $out = New-Object System.Collections.Generic.List[string]
+    $w = [Math]::Max([Math]::Max($Source.Length, $Branch.Length), 8)
+    $lines = @([regex]::Split($Text, "\r\n|\n"))
+    $lineNo = 0
+    $i = 0
+    $shown = 0
+    while ($i -lt $lines.Count) {
+        $line = [string]$lines[$i]
+        if (-not $line.StartsWith('<<<<<<< ')) { $lineNo++; $i++; continue }
+        $start = $lineNo + 1
+        $parts = @{
+            ours   = New-Object System.Collections.Generic.List[string]
+            base   = New-Object System.Collections.Generic.List[string]
+            theirs = New-Object System.Collections.Generic.List[string]
+        }
+        $stage = 'ours'
+        $i++
+        while ($i -lt $lines.Count) {
+            $p = [string]$lines[$i]
+            if ($stage -eq 'ours' -and $p.StartsWith('||||||| ')) { $stage = 'base'; $i++; continue }
+            if (($stage -eq 'ours' -or $stage -eq 'base') -and $p -eq '=======') { $stage = 'theirs'; $i++; continue }
+            if ($stage -eq 'theirs' -and $p.StartsWith('>>>>>>> ')) { $i++; break }
+            $parts[$stage].Add($p)
+            $i++
+        }
+        $lineNo += $parts['ours'].Count
+        $shown++
+        if ($shown -gt 10) { continue }
+        $out.Add("      conflict at line $start of '$Branch':")
+        foreach ($side in @(@($Branch, 'ours'), @($Source, 'theirs'), @('original', 'base'))) {
+            $block = $parts[[string]$side[1]]
+            $label = ([string]$side[0]).PadRight($w)
+            if ($block.Count -eq 0) { $out.Add("        $label | (no lines)"); continue }
+            for ($k = 0; $k -lt [Math]::Min(8, $block.Count); $k++) {
+                $prefix = if ($k -eq 0) { $label } else { ' ' * $w }
+                $out.Add("        $prefix | $($block[$k])")
+            }
+            if ($block.Count -gt 8) { $out.Add("        $(' ' * $w) | ... ($($block.Count - 8) more line(s))") }
+        }
+    }
+    if ($shown -gt 10) { $out.Add("      ... and $($shown - 10) more conflicting block(s) in this file") }
+    return @($out)
+}
+
+function Get-ConflictFileDetails {
+    # Describes the still-conflicted files for the conflict log. Call before the merge is aborted.
+    param([string]$WorkDir, [string[]]$Files, [hashtable]$Codes, [string]$Source, [string]$Branch)
+    $out = New-Object System.Collections.Generic.List[string]
+    $out.Add('Result: NOT resolved - nothing was picked, because that would drop a change. Branch left unchanged.')
+    $out.Add('Files:')
+    foreach ($file in @($Files)) {
+        $code = [string]$Codes[$file]
+        $out.Add("  - $file  [$(Get-ConflictKindText -Code $code -Source $Source -Branch $Branch)]")
+        $full = Get-WorktreePath -WorkDir $WorkDir -File $file
+        if (($code -eq 'UU' -or $code -eq 'AA') -and (Test-Path -LiteralPath $full -PathType Leaf)) {
+            $read = Read-WorktreeText -FullPath $full
+            if ($read.Binary) { $out.Add('      (binary file - compare both versions by hand)') }
+            else { foreach ($l in @(Get-ConflictHunkLines -Text $read.Text -Source $Source -Branch $Branch)) { $out.Add($l) } }
+        }
+    }
+    $out.Add('To fix it by hand:')
+    $out.Add("  git fetch origin")
+    $out.Add("  git checkout $Branch")
+    $out.Add("  git pull")
+    $out.Add("  git merge origin/$Source")
+    $out.Add("  (resolve the files above, keeping both changes where needed)")
+    $out.Add("  git add <files>; git commit; git push")
+    return @($out)
+}
+
 function Register-MergeConflict {
     param(
         [hashtable]$Node,
@@ -2244,24 +2373,14 @@ function Register-MergeConflict {
         [string]$Branch,
         [string[]]$Files,
         [string]$Reason,
-        [string]$PrMessage
+        [string]$PrMessage,
+        [string[]]$Details = @()
     )
     Write-Log -Label 'merge-conflict' -Object @{ branch = $Branch; source = $Source; files = @($Files); reason = $Reason }
-    $conflictLog = Resolve-BranchSyncFilePath -Path 'branch-sync-conflicts.log'
-    $logDir = Split-Path -Parent $conflictLog
-    if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
-        New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-    }
-    $logEntry = @(
-        "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ssK')] UNRESOLVED CONFLICT",
-        "Source: $Source",
-        "Branch: $Branch",
-        "Reason: $Reason",
-        "Files: $(if (@($Files).Count -gt 0) { @($Files) -join ', ' } else { 'none reported' })",
-        ''
-    ) -join [Environment]::NewLine
-    Add-Content -LiteralPath $conflictLog -Value $logEntry -Encoding utf8
-    Write-Host "branch-sync:conflict-log=$conflictLog"
+    $logLines = @("Reason: $Reason")
+    if (@($Details).Count -gt 0) { $logLines += @($Details) }
+    else { $logLines += "Files: $(if (@($Files).Count -gt 0) { @($Files) -join ', ' } else { 'none reported' })" }
+    Write-ConflictLog -Title 'CONFLICT NOT RESOLVED' -Source $Source -Branch $Branch -Lines $logLines
     [void]$script:state.conflicts.Add("$Source -> $Branch")
     [void]$script:state.conflictDetails.Add(@{ source = $Source; branch = $Branch; files = @($Files) })
     Write-Host "::warning::$Reason"
@@ -2347,8 +2466,22 @@ function Convert-ConflictText {
                 $baseText = ($base -join $nl)
                 if ([string]::Equals($oursText, $baseText, $ordinal)) { $pick = $theirs }
                 elseif ([string]::Equals($theirsText, $baseText, $ordinal)) { $pick = $ours }
+                elseif ($ours.Count -eq $base.Count -and $theirs.Count -eq $base.Count) {
+                    # Both sides edited this block, but possibly on different lines. Combine line by
+                    # line; a line changed differently on both sides cannot be merged without loss.
+                    $combined = New-Object System.Collections.Generic.List[string]
+                    for ($k = 0; $k -lt $base.Count; $k++) {
+                        $o = [string]$ours[$k]; $t = [string]$theirs[$k]; $b = [string]$base[$k]
+                        if ([string]::Equals($o, $t, $ordinal)) { $combined.Add($o) }
+                        elseif ([string]::Equals($o, $b, $ordinal)) { $combined.Add($t) }
+                        elseif ([string]::Equals($t, $b, $ordinal)) { $combined.Add($o) }
+                        else { $combined = $null; break }
+                    }
+                    if ($null -ne $combined) { $pick = $combined }
+                }
             }
-            if ($null -eq $pick) { $pick = $theirs }
+            # Never pick a side when both changed the same lines: that would drop someone's work.
+            if ($null -eq $pick) { return $null }
             foreach ($picked in $pick) { $out.Add([string]$picked) }
             continue
         }
@@ -2746,14 +2879,17 @@ function Resolve-UnmergedFiles {
     )
     $resolved = @()
     $unresolved = @()
+    $methods = @{}
     foreach ($file in @($Files)) {
         if (Test-ResolveFileByGitDiff -WorkDir $WorkDir -File $file) {
             $resolved += $file
+            $methods[$file] = 'only one side really changed this file (or both made the same change); that version was kept'
             continue
         }
         if (Test-ResolveFileByGitMergeFile -WorkDir $WorkDir -File $file) {
             Write-Host ("branch-sync: auto-resolve=git-merge-file {0}" -f $file)
             $resolved += $file
+            $methods[$file] = 'the two sides changed different lines; both changes were kept'
             continue
         }
         $full = Get-WorktreePath -WorkDir $WorkDir -File $file
@@ -2778,8 +2914,9 @@ function Resolve-UnmergedFiles {
             continue
         }
         $resolved += $file
+        $methods[$file] = 'the two sides changed different lines; both changes were kept'
     }
-    return @{ resolved = @($resolved); unresolved = @($unresolved) }
+    return @{ resolved = @($resolved); unresolved = @($unresolved); methods = $methods }
 }
 
 function Restore-ConflictFileToOurs {
@@ -3176,19 +3313,12 @@ function Resolve-MergeConflictForNode {
     Write-Host "branch-sync: attempting automatic conflict resolution for '$branch'"
     # Preserve a crash point so an interrupted merge can be resumed from its conflict worktree.
     Test-CrashPoint "conflict-prompted:$branch"
+    $conflictCodes = Get-ConflictStatusCodes -WorkDir $WorkDir
     $cleanFiles = @(Get-StagedMergePaths -WorkDir $WorkDir | Where-Object { $ConflictFiles -notcontains $_ })
     $attempt = Resolve-UnmergedFiles -WorkDir $WorkDir -Files $ConflictFiles
     $resolvedFiles = @($cleanFiles) + @($attempt.resolved)
     $unresolvedFiles = @($attempt.unresolved)
     Write-Host ("branch-sync: resolved {0} file(s); still conflicted {1}" -f $resolvedFiles.Count, $unresolvedFiles.Count)
-    if ($unresolvedFiles.Count -gt 0) {
-        Write-Host ("branch-sync: taking incoming '$source' for remaining: {0}" -f ($unresolvedFiles -join ', '))
-        foreach ($file in $unresolvedFiles) {
-            Invoke-Git -ArgList @('checkout', '--theirs', '--', $file) -Dir $WorkDir -MustSucceed $false | Out-Null
-            Invoke-Git -ArgList @('add', '--', $file) -Dir $WorkDir -MustSucceed $false | Out-Null
-        }
-        $unresolvedFiles = @(Get-UnmergedPaths -WorkDir $WorkDir)
-    }
     if ([string]$env:BRANCH_SYNC_TEST_FORCE_UNRESOLVED -eq $branch) {
         $unresolvedFiles = @($ConflictFiles)
     }
@@ -3202,13 +3332,23 @@ function Resolve-MergeConflictForNode {
             return $false
         }
         Write-Host "branch-sync: auto-resolve compared changes and created the merge commit"
+        $resolvedLines = @('Result: resolved automatically - no change from either side was dropped.',
+            'The branch still has to pass the test command before it is pushed.', 'Files:')
+        foreach ($file in @($attempt.resolved)) {
+            $resolvedLines += "  - $file  [$(Get-ConflictKindText -Code ([string]$conflictCodes[$file]) -Source $source -Branch $branch)]"
+            $resolvedLines += "      resolved: $($attempt.methods[$file])"
+        }
+        Write-ConflictLog -Title 'CONFLICT RESOLVED' -Source $source -Branch $branch -Lines $resolvedLines
         if ($DeferPublish) { return $true }
         return (Complete-MergedBranch -Node $Node -WorkDir $WorkDir -RepoDir $RepoDir -PartialFiles @())
     }
+    # Capture the conflicting lines before the merge is aborted, so the log shows what to fix.
+    $details = @(Get-ConflictFileDetails -WorkDir $WorkDir -Files $unresolvedFiles -Codes $conflictCodes -Source $source -Branch $branch)
     Undo-InProgressMerge -WorkDir $WorkDir -LeaveOnBranch $true
     Register-MergeConflict -Node $Node -Source $source -Branch $branch -Files $unresolvedFiles `
-        -Reason "merge conflict - could not resolve automatically; branch left unchanged ($($unresolvedFiles.Count) file(s): $($unresolvedFiles -join ', '))" `
-        -PrMessage "could not merge '$source' into '$branch' (conflict). Could not resolve automatically. Branch left unchanged."
+        -Reason "merge conflict - could not resolve automatically without losing a change; branch left unchanged ($($unresolvedFiles.Count) file(s): $($unresolvedFiles -join ', '))" `
+        -PrMessage "could not merge '$source' into '$branch' (conflict). Both sides changed the same code, so nothing was picked automatically. Branch left unchanged; please resolve the conflict on the branch." `
+        -Details $details
     return $false
 }
 

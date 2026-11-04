@@ -42,7 +42,7 @@ When someone merges an approved PR into `mainBranch`:
 6. Existing developer PRs are not replaced. Comment on that PR that the branch was updated. They pick up commits because the branch was pushed.
 7. Every run writes the report: **merged/pushed**, conflicts (with file list), tests failed (with output), and push failures — on both success and failure runs.
 
-Never force-push. Never open a sync PR. On a conflict, automatically attempt a three-way resolution; unresolved overlap falls back to the incoming source. If resolution still fails, log the branch, source, files, and reason to `.opencode/branch-sync/branch-sync-conflicts.log`, leave that branch unchanged, and continue syncing unrelated branches. Conflict handling does not show a popup.
+Never force-push. Never open a sync PR. On a conflict, resolve automatically only when nothing is lost (changes on different lines); never pick one side over the other. Otherwise log the branch, source, files, conflicting lines, and reason to `.opencode/branch-sync/conflict-logs/<YYYY-MM-DD>/conflicts-<HH-mm-ss>.log`, leave that branch unchanged, and continue syncing unrelated branches. Conflict handling does not show a popup.
 
 ```mermaid
 flowchart TD
@@ -189,7 +189,14 @@ This script **reads** `mainBranch` so it can update release and child branches w
 
 ## When a merge conflicts
 
-When a merge conflicts, the script automatically compares both sides with the merge base. If that cannot fully resolve the conflict, it takes the incoming source for remaining conflicted files. If the merge still cannot be completed, it aborts that branch, writes details to `.opencode/branch-sync/branch-sync-conflicts.log`, and continues with unrelated branches. No conflict popup is shown. The normal test and push-approval steps apply after successful resolution; dry-run does not push.
+When a merge conflicts, the script resolves it only when no change from either side is lost:
+
+- Only one side really changed the file (or both made the same change): that version is kept.
+- Both sides changed the same file but on different lines (including neighbouring lines Git reports as a conflict): both changes are combined.
+
+Everything else is **never** picked automatically: the same line changed differently on both sides, add/add with different content, modify/delete, rename/rename, rename/delete, and file/folder name clashes. The merge for that branch is aborted, the branch is left unchanged (and its child branches are skipped), and the run continues with unrelated branches.
+
+Every conflict, resolved or not, is written to a date-wise log: `.opencode/branch-sync/conflict-logs/<YYYY-MM-DD>/conflicts-<HH-mm-ss>.log` (one file per run). Each entry has a timestamp, the branch and source, the type of each conflicted file, and for content conflicts the line number and the branch / source / original text of each conflicting block, plus the commands to fix it by hand. No conflict popup is shown. The normal test and push-approval steps apply after successful resolution; dry-run does not push.
 
 ## When it must stop (do not push that branch)
 
