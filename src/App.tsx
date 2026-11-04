@@ -5,7 +5,6 @@ function App() {
     <>
       sync branches-same line-pushed
       <button>Sync</button>
-      <Test />
     </>
   );
 }
