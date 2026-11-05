@@ -1,3 +1,8 @@
+---
+description: Sync merged main-branch changes into in-progress release and child branches. Use when asked to run, resume, or freshly start branch-sync.
+mode: primary
+---
+
 # Branch sync plan
 
 \*_Goal:_ When approved code is merged into the configured root branch (`mainBranch`), update in-progress release/parent branches with `mainBranch`, then update each release's in-progress child branches. No extra PRs. Never push to `mainBranch`. No hand-maintained branch list.
