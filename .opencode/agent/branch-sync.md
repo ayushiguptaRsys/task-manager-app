@@ -44,7 +44,7 @@ When someone merges an approved PR into `mainBranch`:
 3. Find in-progress releases and their children (rules below).
 4. Print the full plan to the run log. The current configuration does not pause for confirmation.
 5. **Recursive parallel sync:** automatically identify top-level parents from the PR graph, merge those from `mainBranch` at the same time (cheap git worktrees), then process each level of children in parallel from its direct parent. Continue downstream only when a parent updated successfully or was already up to date. A failure blocks only that branch's descendants; sibling branches continue.
-6. Existing developer PRs are not replaced. Comment on that PR that the branch was updated. They pick up commits because the branch was pushed.
+6. Existing developer PRs are not replaced. Unless `skipComments` is true, comment on that PR that the branch was updated. They pick up commits because the branch was pushed.
 7. Every run writes the report: **merged/pushed**, conflicts (with file list), tests failed (with output), and push failures — on both success and failure runs.
 
 Never force-push. Never open a sync PR. On a conflict, resolve automatically only when nothing is lost (changes on different lines); never pick one side over the other. Otherwise log the branch, source, files, conflicting lines, and reason to `.opencode/branch-sync/conflict-logs/<YYYY-MM-DD>/conflicts-<HH-mm-ss>.log`, leave that branch unchanged, and continue syncing unrelated branches. Conflict handling does not show a popup.
@@ -92,11 +92,11 @@ Finished releases with no open PRs are skipped. Names starting with any configur
 
 `syncMode` in the config chooses how candidates are found:
 
-| Value | What is synced |
-|-------|----------------|
-| `pr-only` (default) | Only branches reachable from open PRs (the PR graph). |
-| `prefix-only` | Only branches whose name starts with `releasePrefix` — no PR needed. |
-| `both` | The union of the two: PR-derived branches **plus** every `releasePrefix` branch, de-duplicated. |
+| Value               | What is synced                                                                                  |
+| ------------------- | ----------------------------------------------------------------------------------------------- |
+| `pr-only` (default) | Only branches reachable from open PRs (the PR graph).                                           |
+| `prefix-only`       | Only branches whose name starts with `releasePrefix` — no PR needed.                            |
+| `both`              | The union of the two: PR-derived branches **plus** every `releasePrefix` branch, de-duplicated. |
 
 In `prefix-only` and `both`, a top-level branch is any `releasePrefix` branch whose parent (by git ancestry) is `mainBranch`; its children are the other matching branches that descend from it. Discovery needs no list of branch names — neither in `targets`, on the command line, nor in the config. This is why `targets` can stay empty for normal operation.
 
@@ -159,6 +159,44 @@ Every run writes a report containing successes, skipped branches and PRs, confli
 - **Session report** — `sessionReportFile` (append-only; empty string disables it).
 - **Live summary** — `branch-sync-live-summary.md` is rewritten as each branch finishes, so a run that dies still shows what completed.
 
+### Email notifications (conflict and run summary)
+
+Optional and off by default (`email.enabled: false`). When enabled, branch-sync sends two kinds of mail:
+
+- **Conflict email** — sent immediately when a merge conflict cannot be resolved automatically. It goes to the developer of that branch with the conflict reason, the files, the fix-by-hand commands, the run summary, and the conflict log and a summary-report snapshot attached.
+- **Run summary email** — sent once at the end of a run that handled at least one branch (and on a crash). It goes to the developers involved — everyone who received a conflict email, plus the PR author (or branch/default recipient) of each updated, conflicted, test-failed, push-failed or errored branch — with the complete run summary in the body and the run report attached. On a resume, the summary is sent once per run and status, so a crash summary and the later complete summary are separate. Controlled by `email.sendSummaryReport` (default `true`).
+
+Recipient lookup order (used for both kinds; the PR/branch author comes first):
+
+1. `email.recipients["<branch>"]`
+2. `email.recipients["<github login>"]` (the PR author / branch owner)
+3. `<github login>@<email.domain>` (the PR author / branch owner)
+4. earliest commit author unique to `origin/<branch>` (a branch with no PR; approximates its creator; bot addresses ignored)
+5. last commit author of `origin/<branch>` (bot addresses such as `github-actions[bot]` are ignored)
+6. `email.defaultRecipient`
+
+GitHub does not record the literal branch creator, so the script uses the **PR author** as the stable branch owner. A branch without a PR (prefix-only mode) falls back to the person who made its first unique commit, then to the last commit author, and finally to `email.defaultRecipient`. With `defaultRecipient` set, there is always a recipient, even for a branch with no PR.
+
+Settings are resolved dynamically when left empty, so nothing has to be hardcoded:
+
+1. `from` — `email.from`, then `BRANCH_SYNC_EMAIL_FROM`, then `email.credentialUser`, then the repo's `git config user.email` (bot addresses ignored).
+2. `credentialUser` — `email.credentialUser`, then the resolved `from`.
+3. `smtpHost` — `email.smtpHost`, then `BRANCH_SYNC_SMTP_HOST`, then the sender domain's MX record (for example Microsoft 365 MX → `smtp.office365.com`).
+4. `domain` — `email.domain`, then the sender address domain.
+5. Recipients — dynamic as described above; `recipients`, `domain`, and `defaultRecipient` are optional.
+
+The password is never derived; it is read from the environment variable named by `credentialPasswordEnv` (default `BRANCH_SYNC_SMTP_PASSWORD`). In GitHub Actions that value comes from the `BRANCH_SYNC_SMTP_PASSWORD` repository secret, and the optional sender/host overrides come from the `BRANCH_SYNC_EMAIL_FROM` / `BRANCH_SYNC_SMTP_HOST` repository variables.
+
+**No-password fallback (local Windows only):** when SMTP has no usable host/sender or no password, the script sends through the signed-in **Outlook** profile via COM. It uses Outlook's default account as the sender, so no SMTP host, user, or password is needed. Outlook may show a security prompt ("A program is trying to send an email on your behalf"); if it blocks the send, the failure is logged as a warning. This path is not available in GitHub Actions.
+
+Rules:
+
+- Dry-run never sends email.
+- A failed send is a warning only: it never fails the run, never changes the branch result, and never blocks other branches.
+- Duplicate conflict emails are suppressed per branch/source on resume. Duplicate summary emails are suppressed per run and status. Successful sends are recorded in `.opencode/branch-sync/state/run-state.json`.
+- `email.attachReport: false` sends only the conflict log for a conflict; the summary email is sent without attachment (its body still contains the full summary).
+- The summary email is skipped when the run handled no branches (nothing to sync), so a no-op trigger does not send mail.
+
 **Optional override — `targets` (no-PR / test runs):** when `targets` is set in `.opencode/branch-sync/config/branch-sync.json`, the plan comes **only** from that list. PR discovery is ignored, so real PRs are never touched, and no comments are posted because children have no PR number. Use it for testing or repositories where PR metadata cannot be used; leave `targets` empty for normal PR-driven operation. Two target-list forms are supported:
 
 - **Explicit:** a list of `{ "release": "...", "children": ["..."] }` — you name release and children directly.
@@ -201,17 +239,17 @@ When a merge conflicts, the script resolves it only when no change from either s
 
 Everything else is **never** picked automatically: the same line changed differently on both sides, add/add with different content, modify/delete, rename/rename, rename/delete, and file/folder name clashes. The merge for that branch is aborted, the branch is left unchanged (and its child branches are skipped), and the run continues with unrelated branches.
 
-Every conflict, resolved or not, is written to a date-wise log: `.opencode/branch-sync/conflict-logs/<YYYY-MM-DD>/conflicts-<HH-mm-ss>.log` (one file per run). Each entry has a timestamp, the branch and source, the type of each conflicted file, and for content conflicts the line number and the branch / source / original text of each conflicting block, plus the commands to fix it by hand. No conflict popup is shown. The normal test and push-approval steps apply after successful resolution; dry-run does not push.
+Every conflict, resolved or not, is written to a date-wise log: `.opencode/branch-sync/conflict-logs/<YYYY-MM-DD>/conflicts-<HH-mm-ss>.log` (one file per run). Each entry has a timestamp, the branch and source, the type of each conflicted file, and for content conflicts the line number and the branch / source / original text of each conflicting block, plus the commands to fix it by hand. No conflict popup is shown. The normal test and push-approval steps apply after successful resolution; dry-run does not push. When `email.enabled` is true, an unresolved conflict also emails the developer (see **Conflict email**).
 
 ## When it must stop (do not push that branch)
 
-- Merge **conflict** that the user skips, or that cannot be resolved
-- **Tests fail** (`gulp bundle --ship` + `npm test`)
+- Merge **conflict** that cannot be resolved automatically
+- **Tests fail** (the configured `testCommand`; this repository uses `npm run build`)
 - Remote branch moved since fetch
 - Push rejected (including branch protection)
 - Child belongs to two releases
 
-Then: leave that branch unchanged, **fail the sync run** (red) if any branch failed, **comment on the existing PR**, and **continue the other branches**. Skipping a conflict does not stop the rest of the sync.
+Then: leave that branch unchanged, **fail the sync run** (red) if any branch failed, **comment on the existing PR** (unless `skipComments` is true), and **continue the other branches**. A conflict on one branch does not stop unrelated branches. When email is enabled, the developer is also emailed about the conflict, and the run summary report is emailed to the developers involved at the end of the run.
 
 If **listing PRs fails**: stop the whole run. Do not update releases while children cannot be found.
 
@@ -254,7 +292,7 @@ If the script **times out**: the run is red. Next run continues (already-updated
 `.opencode/branch-sync/tests/run-resume-tests.ps1` runs the real script against a throw-away local bare remote and clone (no GitHub, no network; the temp folder is deleted afterwards).
 
 ```powershell
-powershell -NoProfile -File .opencode\branch-sync\tests\run-resume-tests.ps1            # all 27 scenarios
+powershell -NoProfile -File .opencode\branch-sync\tests\run-resume-tests.ps1            # all 40 scenarios
 powershell -NoProfile -File .opencode\branch-sync\tests\run-resume-tests.ps1 -List      # list them
 powershell -NoProfile -File .opencode\branch-sync\tests\run-resume-tests.ps1 -Only crash-,stuck-merge
 ```
@@ -271,7 +309,7 @@ Test hooks (environment variables, for the test runner only): `BRANCH_SYNC_OFFLI
 
 1. Never push, merge into, or rewrite `mainBranch`. Protection + script.
 2. Never force-push to a release or child. Merge commit only.
-3. Auto resolve uses git 3-way / `git merge-file`. Leftover overlap takes the incoming source. If resolution still fails, log the conflict and leave that branch unchanged. Never push a merge that is still in progress.
+3. Auto resolve uses git 3-way / `git merge-file`. If any overlap remains, abort the merge, log the conflict, and leave that branch unchanged; never pick one side. Never push a merge that is still in progress.
 4. Push only after tests pass on that merge.
 5. The workflow processes only updates to `mainBranch`. Updates to release or child branches are ignored, and pushes made with `GITHUB_TOKEN` do not create a trigger loop.
 6. This script only updates git branches. It does not deploy.
@@ -281,6 +319,7 @@ Test hooks (environment variables, for the test runner only): `BRANCH_SYNC_OFFLI
 10. **No automation prompts:** `promptBeforeRun=false` prints the plan without stopping, and `promptBeforePush=false` pushes automatically after tests pass.
 11. No secrets in the script. The person runs it with their own GitHub credentials, and protected `mainBranch` blocks any direct push.
 12. **Tracked report:** every run updates a single "Branch Sync Report" issue (or local `branch-sync-report.md` when `reportFile` is set) visible to the whole team (last N runs). Successes and failures are shown: which branches were merged/pushed, which conflicted (file list), which failed tests (output), and which failed to push (reason) — so nobody misses a failed branch. In addition, every run is **appended** to an append-only local session report (`branch-sync-session-report.md`, configurable via `sessionReportFile`; set it to an empty string to disable) that keeps the full history of all runs — successes, failures, declined prompts, and crashes — beyond the tracked report's last-N window. **Live summary:** `.opencode/branch-sync/branch-sync-live-summary.md` is rewritten as each branch finishes (pushed, skipped, conflict, test fail, crash). If the agent dies mid-run, that file still shows what already completed.
+13. **Conflict and summary email are opt-in.** The agent never enables `email.enabled`, edits SMTP settings/recipients, or invents addresses; a person configures them. When enabled, an unresolved conflict emails the developer immediately, and every run that handled a branch also emails the run summary report to the developers involved (`email.sendSummaryReport`, default `true`). The SMTP password is read from the environment secret, never stored in the script or config.
 
 ---
 
@@ -299,7 +338,7 @@ GitHub Actions uses its repository token; a local run uses the person's credenti
 
 ## What this includes
 
-1. Tiny config — pause switch, discovery mode (`syncMode`), exclusions (`exclude`, `excludePatterns`, `excludePRs`, plus `exclude-branches.txt` / `exclude-prs.txt`), `mainBranch`, `releasePrefix`, test command (`testCommand`; set `useTestCommand: true` to run it instead of the built-in Jest 29 runner), prompt switches (`promptBeforeRun`, `promptBeforePush`), report options (`reportDateWise` for per-run date folders)
+1. Tiny config — pause switch, discovery mode (`syncMode`), exclusions (`exclude`, `excludePatterns`, `excludePRs`, plus `exclude-branches.txt` / `exclude-prs.txt`), `mainBranch`, `releasePrefix`, test command (`testCommand`; set `useTestCommand: true` to run it instead of the built-in Jest 29 runner), prompt switches (`promptBeforeRun`, `promptBeforePush`), report options (`reportDateWise` for per-run date folders), optional conflict and run-summary email (`email`; disabled by default)
 2. `.opencode/branch-sync/scripts/branch-sync.ps1` — discover, merge, test, push, comment, summary, tracked report
 3. GitHub Actions trigger after a PR merge to `mainBranch`, plus a manual workflow trigger
 4. GitHub protection on `mainBranch` so the script cannot push it
@@ -325,7 +364,7 @@ GitHub Actions uses its repository token; a local run uses the person's credenti
 ## Limits that remain
 
 - Developers with local unpushed commits must **pull** after a sync. They must not force-push over the merge.
-- `gulp bundle` + `npm test` can pass while a web part is still wrong. Feature PRs still need a person.
+- `npm run build` and unit tests can pass while a feature is still wrong. Feature PRs still need a person.
 - A child PR aimed at the wrong base is only **reported**. A person must retarget it.
 
 ---

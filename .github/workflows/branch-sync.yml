@@ -47,5 +47,8 @@ jobs:
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH_SYNC_SMTP_PASSWORD: ${{ secrets.BRANCH_SYNC_SMTP_PASSWORD }}
+          BRANCH_SYNC_EMAIL_FROM: ${{ vars.BRANCH_SYNC_EMAIL_FROM }}
+          BRANCH_SYNC_SMTP_HOST: ${{ vars.BRANCH_SYNC_SMTP_HOST }}
         run: |
           powershell.exe -NoProfile -STA -File .\.opencode\branch-sync\scripts\branch-sync-supervised.ps1

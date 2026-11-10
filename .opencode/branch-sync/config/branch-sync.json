@@ -27,5 +27,20 @@
   "sessionReportFile": "",
   "workspace": null,
   "nodeModulesCache": null,
-  "dryRun": false
+  "dryRun": false,
+  "email": {
+    "enabled": true,
+    "smtpHost": "",
+    "smtpPort": 587,
+    "useSsl": true,
+    "from": "",
+    "credentialUser": "",
+    "credentialPasswordEnv": "BRANCH_SYNC_SMTP_PASSWORD",
+    "domain": "",
+    "recipients": {},
+    "defaultRecipient": "",
+    "subjectPrefix": "[branch-sync]",
+    "attachReport": true,
+    "sendSummaryReport": true
+  }
 }

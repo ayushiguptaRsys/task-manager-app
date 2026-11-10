@@ -53,6 +53,25 @@ $script:targets          = @()
 $script:allowBranchRelation = $true
 $script:syncMode         = 'pr-only'  # 'pr-only', 'prefix-only', 'both'
 $script:discoveredPrefixBranches = @()
+# Conflict email (optional). Disabled unless the config enables it and smtpHost/from are set.
+$script:emailEnabled          = $false
+$script:emailSmtpHost         = ''
+$script:emailSmtpPort         = 587
+$script:emailUseSsl           = $true
+$script:emailFrom             = ''
+$script:emailCredentialUser   = ''
+$script:emailPasswordEnv      = 'BRANCH_SYNC_SMTP_PASSWORD'
+$script:emailDomain           = ''
+$script:emailRecipients       = @{}
+$script:emailDefaultRecipient = ''
+$script:emailSubjectPrefix    = '[branch-sync]'
+$script:emailAttachReport     = $true
+# Send one run-summary email to the developers involved after the run. Only takes effect when
+# email.enabled is true; it never turns email on by itself.
+$script:emailSendSummaryReport = $true
+$script:summaryRecipients      = New-Object System.Collections.Generic.List[string]
+$script:branchAuthors          = @{}
+$script:lastReportPath         = $null
 $script:lastTestOutput   = $null
 $script:wsDir         = Join-Path $env:TEMP 'branch-sync-store'
 $script:npmRoot       = Join-Path $env:TEMP 'branch-sync-npm'
@@ -650,10 +669,15 @@ function Get-OpenPrs {
         if ($p.head.PSObject.Properties['repo'] -and $null -ne $p.head.repo) {
             $headRepo = [string]$p.head.repo.full_name
         }
+        $authorLogin = ''
+        if ($p.PSObject.Properties['user'] -and $null -ne $p.user) {
+            $authorLogin = [string]$p.user.login
+        }
         $prs += [pscustomobject]@{
             Number            = [int]$p.number
             HeadRefName       = [string]$p.head.ref
             BaseRefName       = [string]$p.base.ref
+            AuthorLogin       = $authorLogin
             IsCrossRepository = (-not $headRepo) -or ($headRepo -ne $script:repoFullName)
             CreatedAt         = [string]$p.created_at
         }
@@ -1391,6 +1415,12 @@ function Complete-RunState {
     try {
         $p = Get-RunStatePath
         if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+        # Summary snapshots were only needed while emails for this run were being sent.
+        $stateDir = Resolve-BranchSyncFilePath -Path 'state'
+        if (Test-Path -LiteralPath $stateDir) {
+            Get-ChildItem -LiteralPath $stateDir -Filter 'email-summary-*.md' -ErrorAction SilentlyContinue |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+        }
     }
     catch { }
     $script:runState = $null
@@ -1760,7 +1790,7 @@ function Ensure-LocalReportExcluded {
     # Initialize-Workspace call stashes them too. The restore then collides with the
     # report the script just wrote and the whole apply fails. .git/info/exclude is local
     # to .git and is never stashed, so the report files stay ignored throughout.
-    $names = @('recovery.json', 'recovery.json.tmp', 'run-state.json', 'run-state.json.tmp', 'run.lock', 'conflict-logs/')
+    $names = @('recovery.json', 'recovery.json.tmp', 'run-state.json', 'run-state.json.tmp', 'run.lock', 'conflict-logs/', 'email-summary-*.md')
     foreach ($p in @($script:reportFile, $script:sessionReportFile, $script:liveSummaryFile)) {
         if ([string]::IsNullOrWhiteSpace($p)) { continue }
         $leaf = [System.IO.Path]::GetFileName($p)
@@ -2002,7 +2032,7 @@ function Resolve-FlatTargetPlan {
         if ($ambiguous.Count -gt 0) {
             Write-Log -Label 'warn' -Object @{ branch = $b; parent = $parent; ambiguous = $ambiguous }
         }
-        $null = $group[$parent].Add(@{ Branch = $b; Number = 0; CreatedAt = '' })
+        $null = $group[$parent].Add(@{ Branch = $b; Number = 0; AuthorLogin = ''; CreatedAt = '' })
     }
 
     # build plan entries
@@ -2014,10 +2044,11 @@ function Resolve-FlatTargetPlan {
             Children = @($children | ForEach-Object { $_.Branch })
         }
         $entries += @{
-            Release   = $root
-            PrNumber  = 0
-            CreatedAt = [datetime]::MinValue
-            Children  = $children
+            Release     = $root
+            PrNumber    = 0
+            AuthorLogin = ''
+            CreatedAt   = [datetime]::MinValue
+            Children    = $children
         }
     }
     return $entries
@@ -2035,10 +2066,11 @@ function New-BranchTreeChildren {
         $branch = [string]$entry.Branch
         if ([string]::IsNullOrWhiteSpace($branch)) { continue }
         $children += @{
-            Branch   = $branch
-            Number   = [int]$entry.Number
-            CreatedAt = $entry.CreatedAt
-            Children = @(New-BranchTreeChildren -Parent $branch -ChildrenByParent $ChildrenByParent -Path (@($Path) + $Parent))
+            Branch      = $branch
+            Number      = [int]$entry.Number
+            AuthorLogin = [string]$entry.AuthorLogin
+            CreatedAt   = $entry.CreatedAt
+            Children    = @(New-BranchTreeChildren -Parent $branch -ChildrenByParent $ChildrenByParent -Path (@($Path) + $Parent))
         }
     }
     return $children
@@ -2072,6 +2104,10 @@ function Set-BranchTreeMetadata {
     foreach ($entry in @($Children)) {
         if ([string]::IsNullOrWhiteSpace($entry.Branch)) {
             $entry.Detached = $true
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace([string]$entry.AuthorLogin)) {
+            # Keep PR authors so the end-of-run summary email can reach them.
+            $script:branchAuthors[[string]$entry.Branch] = [string]$entry.AuthorLogin
         }
         foreach ($otherParent in @($ChildrenByParent.Keys)) {
             if ($otherParent -eq $Parent) { continue }
@@ -2382,13 +2418,581 @@ function Register-MergeConflict {
     else { $logLines += "Files: $(if (@($Files).Count -gt 0) { @($Files) -join ', ' } else { 'none reported' })" }
     Write-ConflictLog -Title 'CONFLICT NOT RESOLVED' -Source $Source -Branch $Branch -Lines $logLines
     [void]$script:state.conflicts.Add("$Source -> $Branch")
-    [void]$script:state.conflictDetails.Add(@{ source = $Source; branch = $Branch; files = @($Files) })
+    [void]$script:state.conflictDetails.Add(@{
+            source  = $Source
+            branch  = $Branch
+            files   = @($Files)
+            details = @($Details)
+            reason  = $Reason
+        })
     Write-Host "::warning::$Reason"
     Add-BranchResult -Branch $Branch -Source $Source -Action 'conflict' -Reason $Reason
     if ([string]$script:syncMode -ne 'prefix-only' -and -not (Test-ReleasePrefix -Name $Branch)) {
         Notify-Pr -Node $Node -Message $PrMessage
     } else {
         Write-Log -Label 'comment-skipped-prefix-only' -Object @{ branch = $Branch; message = 'conflict' }
+    }
+    try {
+        Send-ConflictEmail -Node $Node -Source $Source -Branch $Branch -Files $Files -Reason $Reason -Details $Details
+    }
+    catch {
+        # Email must never stop the sync. The conflict is already logged and commented.
+        Write-Host "::warning::could not send conflict email for $Branch`: $($_.Exception.Message)"
+        Write-Log -Label 'email-failed' -Object @{ branch = $Branch; source = $Source; error = $_.Exception.Message }
+    }
+}
+
+function Test-EmailAddress {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    return $Value.Trim() -match '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+}
+
+function Get-GitConfiguredEmail {
+    # Fallback sender identity for local runs: the repo's configured git user.
+    # Bot identities are ignored because they cannot authenticate to SMTP.
+    try {
+        $root = (& git -C $script:homeRoot rev-parse --show-toplevel 2>$null | Select-Object -First 1)
+        $root = ([string]$root).Trim()
+        if ([string]::IsNullOrWhiteSpace($root)) { return $null }
+        $email = (& git -C $root config user.email 2>$null | Select-Object -First 1)
+        $email = ([string]$email).Trim()
+        if (-not (Test-EmailAddress $email)) { return $null }
+        if ($email -match 'github-actions\[bot\]|users\.noreply\.github\.com|^actions@') { return $null }
+        return $email
+    }
+    catch { return $null }
+}
+
+function Get-SmtpHostForDomain {
+    # Derive the SMTP submission host from the sender domain's MX record.
+    # Unknown providers fall back to the documented "smtp.<domain>" convention.
+    param([string]$Domain)
+    if ([string]::IsNullOrWhiteSpace($Domain)) { return $null }
+    try {
+        $records = @(Resolve-DnsName -Name $Domain -Type MX -ErrorAction Stop | Where-Object { $_.NameExchange })
+        $hosts = @($records | Sort-Object Preference | ForEach-Object { ([string]$_.NameExchange).TrimEnd('.').ToLowerInvariant() })
+        foreach ($h in $hosts) {
+            if ($h -match '(^|\.)mail\.protection\.outlook\.com$') { return 'smtp.office365.com' }
+            if ($h -match 'google' -or $h -match 'googlemail')       { return 'smtp.gmail.com' }
+            if ($h -match 'zoho')                                    { return 'smtp.zoho.com' }
+            if ($h -match 'secureserver\.net')                       { return 'smtpout.secureserver.net' }
+            if ($h -match 'proton')                                  { return 'smtp.protonmail.ch' }
+            if ($h -match 'yandex')                                  { return 'smtp.yandex.com' }
+        }
+        $first = $hosts | Select-Object -First 1
+        if ($first) {
+            if ($first -match '^smtp\.') { return $first }
+            if ($first -match '^(mail|mx\d*)\.') { return ($first -replace '^(mail|mx\d*)\.', 'smtp.') }
+        }
+        return "smtp.$Domain"
+    }
+    catch {
+        Write-Log -Label 'email-smtp-lookup-failed' -Object @{ domain = $Domain; error = $_.Exception.Message }
+        return $null
+    }
+}
+
+function Resolve-EmailDynamicSettings {
+    # Fills email settings that the person left empty. Nothing is hardcoded and nothing
+    # is invented: the sender comes from config, then BRANCH_SYNC_EMAIL_FROM, then the
+    # repo's git user.email; the host comes from config, then BRANCH_SYNC_SMTP_HOST,
+    # then the sender domain's MX record; the domain comes from the sender address.
+    # The password is never derived; it still comes from credentialPasswordEnv.
+    if (-not $script:emailEnabled) { return }
+
+    if ([string]::IsNullOrWhiteSpace($script:emailFrom)) {
+        $envFrom = [string]$env:BRANCH_SYNC_EMAIL_FROM
+        if (Test-EmailAddress $envFrom) {
+            $script:emailFrom = $envFrom.Trim()
+        }
+        elseif (Test-EmailAddress $script:emailCredentialUser) {
+            $script:emailFrom = $script:emailCredentialUser.Trim()
+        }
+        else {
+            $gitEmail = Get-GitConfiguredEmail
+            if ($gitEmail) { $script:emailFrom = $gitEmail }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($script:emailCredentialUser) -and (Test-EmailAddress $script:emailFrom)) {
+        $script:emailCredentialUser = $script:emailFrom
+    }
+
+    $fromDomain = $null
+    if ((Test-EmailAddress $script:emailFrom) -and $script:emailFrom -match '@([^@\s]+)$') {
+        $fromDomain = $Matches[1].ToLowerInvariant()
+    }
+    if ([string]::IsNullOrWhiteSpace($script:emailDomain) -and $fromDomain) {
+        $script:emailDomain = $fromDomain
+    }
+    if ([string]::IsNullOrWhiteSpace($script:emailSmtpHost)) {
+        $envHost = [string]$env:BRANCH_SYNC_SMTP_HOST
+        if (-not [string]::IsNullOrWhiteSpace($envHost)) {
+            $script:emailSmtpHost = $envHost.Trim()
+        }
+        elseif ($fromDomain) {
+            $autoHost = Get-SmtpHostForDomain -Domain $fromDomain
+            if ($autoHost) { $script:emailSmtpHost = $autoHost }
+        }
+    }
+
+    if ($script:emailFrom -or $script:emailSmtpHost) {
+        Write-Host ("branch-sync:email-auto from={0} host={1} domain={2}" -f `
+            $(if ($script:emailFrom) { $script:emailFrom } else { '(none)' }), `
+            $(if ($script:emailSmtpHost) { $script:emailSmtpHost } else { '(none)' }), `
+            $(if ($script:emailDomain) { $script:emailDomain } else { '(none)' }))
+    }
+}
+
+function Get-ConflictRecipient {
+    # Recipient lookup order (PR/branch author first, then fallbacks):
+    #   1. email.recipients[<branch>]       (person's explicit override)
+    #   2. email.recipients[<github login>] (the PR author / branch owner)
+    #   3. <github login>@<email.domain>    (the PR author / branch owner)
+    #   4. earliest commit author unique to origin/<branch> (no PR: approximates creator)
+    #   5. last commit author of origin/<branch> (skips bot addresses)
+    #   6. email.defaultRecipient (guarantees a recipient when configured)
+    # GitHub does not record the literal branch creator, so the PR author is the
+    # best stable identity; a branch with no PR falls back to the person who made
+    # its first unique commit, then to the last commit author.
+    param(
+        [hashtable]$Node,
+        [string]$Branch
+    )
+    if ($null -eq $Node) { $Node = @{} }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $login = [string]$Node.AuthorLogin
+
+    if ($script:emailRecipients -and $script:emailRecipients.Count -gt 0) {
+        foreach ($key in @($Branch, $login)) {
+            if ([string]::IsNullOrWhiteSpace($key)) { continue }
+            if ($script:emailRecipients.ContainsKey($key)) {
+                $candidates.Add([string]$script:emailRecipients[$key])
+            }
+        }
+    }
+
+    if ($script:emailDomain -and $login) {
+        $candidates.Add(("{0}@{1}" -f $login, $script:emailDomain))
+    }
+
+    $repo = [string]$script:syncRepoDir
+    if ($repo -and $Branch) {
+        $commitEmail = ''
+        try {
+            $baseline = if ($script:mainBranch) { "origin/$($script:mainBranch)..origin/$Branch" } else { "origin/$Branch" }
+            $raw = @(Invoke-Git -ArgList @('log', '--reverse', '--format=%ae', $baseline) -Dir $repo -MustSucceed $false)
+            foreach ($line in $raw) {
+                $text = [string]$line
+                if ([string]::IsNullOrWhiteSpace($text)) { continue }
+                $isBot = $text -match 'github-actions\[bot\]' -or $text -match '^actions@'
+                if (-not $isBot -and (Test-EmailAddress $text)) {
+                    $commitEmail = $text.Trim()
+                    break
+                }
+            }
+        }
+        catch {
+            Write-Log -Label 'email-author-lookup-failed' -Object @{ branch = $Branch; error = $_.Exception.Message }
+        }
+        if (-not $commitEmail) {
+            try {
+                $raw = @(Invoke-Git -ArgList @('log', '-1', '--format=%ae', "origin/$Branch") -Dir $repo -MustSucceed $false)
+                foreach ($line in $raw) {
+                    $text = [string]$line
+                    if ([string]::IsNullOrWhiteSpace($text)) { continue }
+                    $isBot = $text -match 'github-actions\[bot\]' -or $text -match '^actions@'
+                    if (-not $isBot -and (Test-EmailAddress $text)) {
+                        $commitEmail = $text.Trim()
+                        break
+                    }
+                }
+            }
+            catch {
+                Write-Log -Label 'email-author-lookup-failed' -Object @{ branch = $Branch; error = $_.Exception.Message }
+            }
+        }
+        if ($commitEmail) {
+            $candidates.Add($commitEmail)
+        }
+    }
+
+    if ($script:emailDefaultRecipient) {
+        $candidates.Add([string]$script:emailDefaultRecipient)
+    }
+
+    foreach ($candidate in $candidates) {
+        if (Test-EmailAddress $candidate) {
+            return $candidate.Trim()
+        }
+    }
+    return $null
+}
+
+function Test-OutlookAvailable {
+    # No-password delivery path for a workstation with Outlook signed in.
+    foreach ($key in @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\OUTLOOK.EXE',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\OUTLOOK.EXE'
+    )) {
+        try {
+            $exe = [string](Get-ItemProperty -LiteralPath $key -ErrorAction Stop).'(default)'
+            if (-not [string]::IsNullOrWhiteSpace($exe) -and (Test-Path -LiteralPath $exe)) { return $true }
+        }
+        catch { }
+    }
+    return $false
+}
+
+function Send-OutlookMail {
+    # Uses the signed-in Outlook profile as sender. No SMTP host, user or password.
+    # A security prompt in Outlook can still block it; the caller reports that as a warning.
+    param(
+        [string[]]$To,
+        [string]$Subject,
+        [string]$Body,
+        [string[]]$Attachments = @()
+    )
+    $outlook = $null
+    $mail = $null
+    try {
+        $outlook = New-Object -ComObject Outlook.Application
+        $mail = $outlook.CreateItem(0)
+        $mail.To = (@($To) -join ';')
+        $mail.Subject = $Subject
+        $mail.Body = $Body
+        foreach ($attachmentPath in @($Attachments)) {
+            if ($attachmentPath -and (Test-Path -LiteralPath $attachmentPath)) {
+                [void]$mail.Attachments.Add($attachmentPath)
+            }
+        }
+        $mail.Send()
+        return $true
+    }
+    finally {
+        if ($mail) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($mail) } catch { } }
+        if ($outlook) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($outlook) } catch { } }
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+    }
+}
+
+function Send-BranchSyncMail {
+    # Sends every branch-sync email. Prefers SMTP; when SMTP has no usable credentials
+    # (or no host/sender), falls back to the signed-in Outlook profile on this workstation.
+    # A failed send throws; callers turn that into a warning so it never stops the sync.
+    param(
+        [string[]]$To,
+        [string]$Subject,
+        [string]$Body,
+        [string[]]$Attachments = @()
+    )
+    $validTo = @($To | Where-Object { Test-EmailAddress $_ } | Select-Object -Unique)
+    if ($validTo.Count -eq 0) { return $false }
+
+    $password = ''
+    if ($script:emailPasswordEnv) {
+        $password = [string][Environment]::GetEnvironmentVariable($script:emailPasswordEnv)
+    }
+    $smtpHasAuth = (-not $script:emailCredentialUser) -or (-not [string]::IsNullOrWhiteSpace($password))
+    $useSmtp = (-not [string]::IsNullOrWhiteSpace($script:emailSmtpHost)) -and
+               (-not [string]::IsNullOrWhiteSpace($script:emailFrom)) -and
+               $smtpHasAuth
+
+    if (-not $useSmtp) {
+        if (Test-OutlookAvailable) {
+            Write-Host 'branch-sync:email-delivery=outlook'
+            return (Send-OutlookMail -To $validTo -Subject $Subject -Body $Body -Attachments $Attachments)
+        }
+        throw 'No usable SMTP credentials and Outlook is not available on this machine.'
+    }
+
+    Write-Host 'branch-sync:email-delivery=smtp'
+    $mail = $null
+    $client = $null
+    try {
+        $mail = New-Object -TypeName System.Net.Mail.MailMessage
+        $mail.From = New-Object -TypeName System.Net.Mail.MailAddress -ArgumentList $script:emailFrom
+        foreach ($address in $validTo) { $mail.To.Add($address) }
+        $mail.Subject = $Subject
+        $mail.Body = $Body
+        $mail.IsBodyHtml = $false
+        $mail.BodyEncoding = [System.Text.Encoding]::UTF8
+        foreach ($attachmentPath in @($Attachments)) {
+            if ($attachmentPath -and (Test-Path -LiteralPath $attachmentPath)) {
+                [void]$mail.Attachments.Add((New-Object -TypeName System.Net.Mail.Attachment -ArgumentList $attachmentPath))
+            }
+        }
+
+        $client = New-Object -TypeName System.Net.Mail.SmtpClient -ArgumentList $script:emailSmtpHost, ([int]$script:emailSmtpPort)
+        $client.EnableSsl = [bool]$script:emailUseSsl
+        $client.Timeout = 30000
+        if ($script:emailCredentialUser -and $password) {
+            $client.Credentials = New-Object -TypeName System.Net.NetworkCredential -ArgumentList $script:emailCredentialUser, $password
+        }
+        $client.Send($mail)
+        return $true
+    }
+    finally {
+        if ($mail) { $mail.Dispose() }
+        if ($client) { $client.Dispose() }
+    }
+}
+
+function Test-EmailReady {
+    # Config gate shared by conflict and summary mail. Logs why an email was skipped.
+    param([string]$Kind, [string]$Branch, [string]$Source)
+    if (-not $script:emailEnabled) { return $false }
+    if ($script:dryRun) {
+        Write-Log -Label 'email-skipped-dry-run' -Object @{ kind = $Kind; branch = $Branch; source = $Source }
+        return $false
+    }
+    if ([string]::IsNullOrWhiteSpace($script:emailSmtpHost) -or [string]::IsNullOrWhiteSpace($script:emailFrom)) {
+        if (Test-OutlookAvailable) {
+            Write-Host 'branch-sync:email-delivery=outlook'
+            return $true
+        }
+        Write-Host "::warning::email.enabled is true but no sender/host could be resolved and Outlook is unavailable; set email.from/smtpHost, BRANCH_SYNC_EMAIL_FROM/BRANCH_SYNC_SMTP_HOST, or a real git user.email"
+        Write-Log -Label 'email-skipped-config' -Object @{ kind = $Kind; branch = $Branch; source = $Source; reason = 'smtpHost/from missing and Outlook unavailable' }
+        return $false
+    }
+    return $true
+}
+
+function Get-SummarySnapshotPath {
+    # Writes a stable, per-run copy of the summary so an email always has a report to attach,
+    # even before the end-of-run report file exists (date-wise mode writes it at the end).
+    param([string]$Suffix = '')
+    try {
+        $dir = Resolve-BranchSyncFilePath -Path 'state'
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        $safeSuffix = ''
+        if (-not [string]::IsNullOrWhiteSpace($Suffix)) {
+            $safeSuffix = '-' + ($Suffix -replace '[^A-Za-z0-9._-]', '_')
+        }
+        $runLabel = if (-not [string]::IsNullOrWhiteSpace([string]$script:runId)) { [string]$script:runId } else { (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss') }
+        $path = Join-Path $dir ("email-summary-$runLabel$safeSuffix.md")
+        $title = if ($script:reportTitle) { [string]$script:reportTitle } else { 'Branch Sync Report' }
+        $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
+        $text = @("## $title", '', "Run at: $stamp", '', (Get-SyncSummaryMarkdown), '') -join "`n"
+        Set-Content -LiteralPath $path -Value $text -Encoding utf8
+        return $path
+    }
+    catch {
+        Write-Log -Label 'email-summary-file-failed' -Object @{ error = $_.Exception.Message }
+        return $null
+    }
+}
+
+function Get-SummaryAttachments {
+    # Prefer the report this run already wrote; otherwise attach a snapshot of the summary.
+    param([string]$Branch = '')
+    $list = New-Object System.Collections.Generic.List[string]
+    if ($script:lastReportPath -and (Test-Path -LiteralPath $script:lastReportPath)) {
+        $list.Add($script:lastReportPath)
+    }
+    else {
+        $snapshot = Get-SummarySnapshotPath -Suffix $Branch
+        if ($snapshot) { $list.Add($snapshot) }
+    }
+    return @($list)
+}
+
+function Send-ConflictEmail {
+    param(
+        [hashtable]$Node,
+        [string]$Source,
+        [string]$Branch,
+        [string[]]$Files = @(),
+        [string]$Reason = '',
+        [string[]]$Details = @()
+    )
+    if (-not (Test-EmailReady -Kind 'conflict' -Branch $Branch -Source $Source)) { return }
+
+    $sentKey = "$Source|$Branch"
+    $nodeState = Get-NodeState -Branch $Branch
+    if ($nodeState -and [string]$nodeState.emailSentFor -eq $sentKey) {
+        Write-Log -Label 'email-already-sent' -Object @{ branch = $Branch; source = $Source }
+        return
+    }
+
+    $to = Get-ConflictRecipient -Node $Node -Branch $Branch
+    if (-not $to) {
+        Write-Host "::warning::no recipient for conflict email ($Source -> $Branch); set email.recipients or email.defaultRecipient"
+        Write-Log -Label 'email-no-recipient' -Object @{ branch = $Branch; source = $Source }
+        return
+    }
+    # Remember the developer so the run-summary email reaches the same person.
+    if (-not $script:summaryRecipients.Contains($to)) { $script:summaryRecipients.Add($to) }
+
+    $subject = '{0} Conflict: {1} -> {2}' -f $script:emailSubjectPrefix, $Source, $Branch
+    $logPath = [string](Get-ConflictLogPath)
+    $detailLines = @($Details)
+    if ($detailLines.Count -eq 0) {
+        $fileText = if (@($Files).Count -gt 0) { @($Files) -join ', ' } else { 'none reported' }
+        $detailLines = @("Files: $fileText")
+    }
+
+    $lines = @(
+        'Hello,',
+        '',
+        "The branch-sync automation could not merge '$Source' into '$Branch'.",
+        'The branch was left unchanged and nothing was pushed.',
+        ''
+    )
+    if ($Reason) { $lines += @("Reason: $Reason", '') }
+    $lines += @(
+        'Conflict details:',
+        ($detailLines -join "`n"),
+        '',
+        "Conflict log: $logPath",
+        '',
+        'Fix it by hand:',
+        '  git fetch origin',
+        "  git checkout $Branch",
+        '  git pull',
+        "  git merge origin/$Source",
+        '  (resolve the conflicts, keeping both changes where needed)',
+        '  git add <files>',
+        '  git commit',
+        '  git push',
+        '',
+        'Run summary (a copy of the summary report is attached):',
+        '',
+        (Get-SyncSummaryMarkdown)
+    )
+    $body = $lines -join "`n"
+
+    $attachments = New-Object System.Collections.Generic.List[string]
+    if ($logPath -and (Test-Path -LiteralPath $logPath)) { $attachments.Add($logPath) }
+    if ($script:emailAttachReport) {
+        foreach ($summaryAttachment in @(Get-SummaryAttachments -Branch $Branch)) { $attachments.Add($summaryAttachment) }
+    }
+
+    try {
+        $sent = Send-BranchSyncMail -To @($to) -Subject $subject -Body $body -Attachments @($attachments)
+    }
+    catch {
+        Write-Host "::warning::conflict email failed for $Branch`: $($_.Exception.Message)"
+        Write-Log -Label 'email-failed' -Object @{ kind = 'conflict'; branch = $Branch; source = $Source; to = $to; error = $_.Exception.Message }
+        return
+    }
+    if (-not $sent) {
+        Write-Host "::warning::no valid recipient for conflict email ($Source -> $Branch)"
+        Write-Log -Label 'email-no-recipient' -Object @{ branch = $Branch; source = $Source }
+        return
+    }
+    Write-Host "branch-sync:email=sent conflict $sentKey -> $to"
+    Write-Log -Label 'email-sent' -Object @{ kind = 'conflict'; branch = $Branch; source = $Source; to = $to; attachments = @($attachments) }
+    try { Set-NodeState -Branch $Branch -Fields @{ emailSentFor = $sentKey; emailSentTo = $to } }
+    catch { Write-Host "::warning::could not record conflict email state for $Branch`: $($_.Exception.Message)" }
+}
+
+function Send-SummaryEmail {
+    # After the run, send the summary report to the developers involved (the same people who get
+    # conflict mail, plus the author/default recipient of each handled branch). One email per run
+    # and status; a crash summary and the later complete summary are separate.
+    param([string]$ReportPath = $null)
+    if (-not $script:emailSendSummaryReport) { return }
+    if (-not (Test-EmailReady -Kind 'summary' -Branch '' -Source '')) { return }
+
+    $hasResults = @($script:state.results).Count -gt 0
+    $hasFailures = @($script:state.conflicts).Count -gt 0 -or
+        @($script:state.testFails).Count -gt 0 -or
+        @($script:state.errors).Count -gt 0 -or
+        @($script:state.pushFails).Count -gt 0
+    if (-not $hasResults) {
+        Write-Log -Label 'email-summary-skipped-empty' -Object @{ reason = 'no branches were handled' }
+        return
+    }
+
+    $sentKey = "$($script:runId)|$($script:liveSummaryStatus)"
+    if ($script:runState -and [string]$script:runState.summaryEmailSentFor -eq $sentKey) {
+        Write-Log -Label 'email-summary-already-sent' -Object @{ runId = $script:runId; status = $script:liveSummaryStatus }
+        return
+    }
+
+    $recipients = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    foreach ($candidate in @($script:summaryRecipients)) {
+        if ((Test-EmailAddress $candidate) -and -not $seen.ContainsKey($candidate.ToLower())) {
+            $seen[$candidate.ToLower()] = $true
+            $recipients.Add($candidate.Trim())
+        }
+    }
+    foreach ($result in @($script:state.results)) {
+        if (@('updated', 'tested-not-pushed', 'dry-merge', 'conflict', 'test-failed', 'push-failed', 'error') -notcontains [string]$result.action) { continue }
+        $branchName = [string]$result.branch
+        $authorLogin = ''
+        if ($script:branchAuthors -and $script:branchAuthors.ContainsKey($branchName)) { $authorLogin = [string]$script:branchAuthors[$branchName] }
+        $candidate = Get-ConflictRecipient -Node @{ AuthorLogin = $authorLogin } -Branch $branchName
+        if ((Test-EmailAddress $candidate) -and -not $seen.ContainsKey($candidate.ToLower())) {
+            $seen[$candidate.ToLower()] = $true
+            $recipients.Add($candidate.Trim())
+        }
+    }
+    if ((Test-EmailAddress $script:emailDefaultRecipient) -and -not $seen.ContainsKey($script:emailDefaultRecipient.ToLower())) {
+        $recipients.Add($script:emailDefaultRecipient.Trim())
+    }
+
+    if ($recipients.Count -eq 0) {
+        Write-Host '::warning::no recipient for the branch-sync summary email; set email.recipients or email.defaultRecipient'
+        Write-Log -Label 'email-summary-no-recipient' -Object @{ runId = $script:runId }
+        return
+    }
+
+    $statusText = if ($hasFailures) { 'finished with failures' } else { 'finished successfully' }
+    $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm') + ' UTC'
+    $subject = '{0} Run summary ({1}): {2}' -f $script:emailSubjectPrefix, $statusText, $stamp
+
+    $lines = @(
+        'Hello,',
+        '',
+        "The branch-sync run $statusText at $stamp.",
+        '',
+        (Get-SyncSummaryMarkdown),
+        ''
+    )
+    if ($ReportPath -and (Test-Path -LiteralPath $ReportPath)) {
+        $lines += @("The full run report is attached ($ReportPath).", '')
+    }
+    else {
+        $lines += @('A copy of the run summary is attached.', '')
+    }
+    if ($hasFailures) {
+        $lines += @('A failed branch was left unchanged and nothing was pushed for it. See the summary and the attached report for the conflict, test or push details.', '')
+    }
+    $body = $lines -join "`n"
+
+    $attachments = New-Object System.Collections.Generic.List[string]
+    if ($script:emailAttachReport) {
+        if ($ReportPath -and (Test-Path -LiteralPath $ReportPath)) { $attachments.Add($ReportPath) }
+        else { foreach ($summaryAttachment in @(Get-SummaryAttachments)) { $attachments.Add($summaryAttachment) } }
+    }
+
+    try {
+        $sent = Send-BranchSyncMail -To @($recipients) -Subject $subject -Body $body -Attachments @($attachments)
+    }
+    catch {
+        Write-Host "::warning::summary email failed: $($_.Exception.Message)"
+        Write-Log -Label 'email-failed' -Object @{ kind = 'summary'; runId = $script:runId; to = @($recipients); error = $_.Exception.Message }
+        return
+    }
+    if (-not $sent) {
+        Write-Host '::warning::no valid recipient for the branch-sync summary email'
+        Write-Log -Label 'email-summary-no-recipient' -Object @{ runId = $script:runId }
+        return
+    }
+    Write-Host "branch-sync:email=sent summary -> $(@($recipients) -join ', ')"
+    Write-Log -Label 'email-sent' -Object @{ kind = 'summary'; runId = $script:runId; to = @($recipients); attachments = @($attachments) }
+    try {
+        if ($script:runState) {
+            $script:runState.summaryEmailSentFor = $sentKey
+            Save-RunState
+        }
+    }
+    catch {
+        Write-Host "::warning::could not record summary email state: $($_.Exception.Message)"
     }
 }
 
@@ -3622,6 +4226,35 @@ try {
                 if ($cfg.PSObject.Properties['dryRun'])        { $cfgDryRun = [bool]$cfg.dryRun }
                 if ($cfg.PSObject.Properties['skipPush'])       { $script:skipPush = [bool]$cfg.skipPush }
                 if ($cfg.PSObject.Properties['skipComments'])   { $script:skipComments = [bool]$cfg.skipComments }
+                if ($cfg.PSObject.Properties['email'] -and $null -ne $cfg.email) {
+                    $em = $cfg.email
+                    $emailKeys = @('enabled','smtpHost','smtpPort','useSsl','from','credentialUser','credentialPasswordEnv','domain','defaultRecipient','subjectPrefix','attachReport','sendSummaryReport')
+                    foreach ($k in $emailKeys) {
+                        if (-not $em.PSObject.Properties[$k]) { continue }
+                        switch ($k) {
+                            'enabled'            { $script:emailEnabled = [bool]$em.enabled }
+                            'smtpHost'           { $script:emailSmtpHost = [string]$em.smtpHost }
+                            'smtpPort'           { if ([int]$em.smtpPort -gt 0) { $script:emailSmtpPort = [int]$em.smtpPort } }
+                            'useSsl'             { $script:emailUseSsl = [bool]$em.useSsl }
+                            'from'               { $script:emailFrom = [string]$em.from }
+                            'credentialUser'     { $script:emailCredentialUser = [string]$em.credentialUser }
+                            'credentialPasswordEnv' { if ($em.credentialPasswordEnv) { $script:emailPasswordEnv = [string]$em.credentialPasswordEnv } }
+                            'domain'             { $script:emailDomain = [string]$em.domain }
+                            'defaultRecipient'   { $script:emailDefaultRecipient = [string]$em.defaultRecipient }
+                            'subjectPrefix'      { if ($em.subjectPrefix) { $script:emailSubjectPrefix = [string]$em.subjectPrefix } }
+                            'attachReport'       { $script:emailAttachReport = [bool]$em.attachReport }
+                            'sendSummaryReport'  { $script:emailSendSummaryReport = [bool]$em.sendSummaryReport }
+                        }
+                    }
+                    if ($em.PSObject.Properties['recipients'] -and $null -ne $em.recipients) {
+                        $script:emailRecipients = @{}
+                        foreach ($prop in $em.recipients.PSObject.Properties) {
+                            if (-not [string]::IsNullOrWhiteSpace([string]$prop.Value)) {
+                                $script:emailRecipients[[string]$prop.Name] = [string]$prop.Value
+                            }
+                        }
+                    }
+                }
                 if ($cfg.PSObject.Properties['promptBeforePush']) { $script:promptBeforePush = [bool]$cfg.promptBeforePush }
                 if ($cfg.PSObject.Properties['promptBeforeRun']) { $script:promptBeforeRun = [bool]$cfg.promptBeforeRun }
                 if ($cfg.PSObject.Properties['pauseBetweenBranchesSeconds']) {
@@ -3663,6 +4296,9 @@ try {
             }
         }
     }
+
+    # Fill any email setting the person left empty (git identity, MX lookup) after config load.
+    Resolve-EmailDynamicSettings
 
     # Test hooks: short timeouts so the "stuck test" / "stuck merge" cases finish in seconds.
     $envSec = 0
@@ -3896,6 +4532,7 @@ try {
                     ''
                 ) -join "`n"
                 Set-Content -LiteralPath $dateWisePath -Value $bodyText -Encoding utf8
+                $script:lastReportPath = $dateWisePath
                 Write-Host "branch-sync:report=date-wise ($dateWisePath)"
                 return
             }
@@ -3926,6 +4563,7 @@ try {
                 Write-Host "::warning::branch-sync report truncated to 60000 chars"
             }
             Set-Content -LiteralPath $script:reportFile -Value $bodyText -Encoding utf8
+            $script:lastReportPath = $script:reportFile
             Write-Host "branch-sync:report=local-file ($script:reportFile)"
             return
         }
@@ -4091,14 +4729,15 @@ try {
                 [void]$forkBranches.Add("$head -> $base")
                 continue
             }
+            $authorLogin = [string]$pr.AuthorLogin
             if ($base -eq $script:mainBranch) {
-                $releasePrs += @{ Branch = $head; Number = $prNum; CreatedAt = $pr.createdAt }
+                $releasePrs += @{ Branch = $head; Number = $prNum; AuthorLogin = $authorLogin; CreatedAt = $pr.createdAt }
             }
             elseif ($head -ne $base) {
                 $isBaseNameOk = $script:allowBranchRelation -or (Test-ReleasePrefix -Name $base)
                 if ($isBaseNameOk) {
                     if (-not $prChildren.ContainsKey($base)) { $prChildren[$base] = @() }
-                    $prChildren[$base] += @{ Branch = $head; Number = $prNum; CreatedAt = $pr.createdAt }
+                    $prChildren[$base] += @{ Branch = $head; Number = $prNum; AuthorLogin = $authorLogin; CreatedAt = $pr.createdAt }
                 }
             }
         }
@@ -4308,7 +4947,7 @@ try {
                 if (-not $prChildren.ContainsKey([string]$parent)) { $prChildren[[string]$parent] = @() }
                 $already = @($prChildren[[string]$parent] | Where-Object { [string]$_.Branch -eq $childName })
                 if ($already.Count -eq 0) {
-                    $prChildren[[string]$parent] += @{ Branch = $childName; Number = 0; CreatedAt = '' }
+                    $prChildren[[string]$parent] += @{ Branch = $childName; Number = 0; AuthorLogin = ''; CreatedAt = '' }
                     $ancestryChildNames += $childName
                 }
             }
@@ -4372,10 +5011,11 @@ try {
             $planPrNum = 0
             if ($mode -ne 'prefix-only' -and $relPr) { $planPrNum = [int]$relPr.Number }
             $plan += @{
-                Release   = $rel
-                PrNumber  = $planPrNum
-                CreatedAt = $created
-                Children  = $children
+                Release     = $rel
+                PrNumber    = $planPrNum
+                AuthorLogin = $(if ($relPr) { [string]$relPr.AuthorLogin } else { '' })
+                CreatedAt   = $created
+                Children    = $children
             }
         }
     }
@@ -4414,17 +5054,18 @@ try {
                 $relName = [string]$t.release
                 $children = @()
                 foreach ($cn in @($t.children)) {
-                    $children += @{ Branch = [string]$cn; Number = 0; CreatedAt = ''; Children = @() }
+                    $children += @{ Branch = [string]$cn; Number = 0; AuthorLogin = ''; CreatedAt = ''; Children = @() }
                 }
                 $targetMap[$relName] = $children
             }
             $childBranches = @($targetMap.Values | ForEach-Object { $_ } | ForEach-Object { $_.Branch } | Select-Object -Unique)
             foreach ($relName in @($targetMap.Keys | Where-Object { $_ -notin $childBranches })) {
                 $plan += @{
-                    Release   = $relName
-                    PrNumber  = 0
-                    CreatedAt = [datetime]::MinValue
-                    Children  = @(New-BranchTreeChildren -Parent $relName -ChildrenByParent $targetMap)
+                    Release     = $relName
+                    PrNumber    = 0
+                    AuthorLogin = ''
+                    CreatedAt   = [datetime]::MinValue
+                    Children    = @(New-BranchTreeChildren -Parent $relName -ChildrenByParent $targetMap)
                 }
             }
             $plan = @($plan | Sort-Object { $_.CreatedAt })
@@ -4462,6 +5103,9 @@ try {
     }
 
     foreach ($rel in $plan) {
+        if ($rel.Release -and -not [string]::IsNullOrWhiteSpace([string]$rel.AuthorLogin)) {
+            $script:branchAuthors[[string]$rel.Release] = [string]$rel.AuthorLogin
+        }
         if ($mode -eq 'prefix-only') {
             $rel.PrNumber = 0
             if ($rel.Children) {
@@ -4579,11 +5223,12 @@ try {
     $releaseNodes = @()
     foreach ($rel in $plan) {
         $releaseNodes += @{
-            Kind    = 'release'
-            Branch  = $rel.Release
-            Source  = $script:mainBranch
-            Number  = $rel.PrNumber
-            Release = $rel.Release
+            Kind        = 'release'
+            Branch      = $rel.Release
+            Source      = $script:mainBranch
+            Number      = $rel.PrNumber
+            AuthorLogin = [string]$rel.AuthorLogin
+            Release     = $rel.Release
         }
     }
     Write-Step "Parallel sync $($releaseNodes.Count) $($script:releasePrefix) branch(es)"
@@ -4621,10 +5266,11 @@ try {
                 continue
             }
             $childNodes += @{
-                Kind   = 'child'
-                Branch = $entry.Branch
-                Source = $item.Parent
-                Number = $entry.Number
+                Kind        = 'child'
+                Branch      = $entry.Branch
+                Source      = $item.Parent
+                Number      = $entry.Number
+                AuthorLogin = [string]$entry.AuthorLogin
             }
         }
         foreach ($item in $blocked) {
@@ -4661,9 +5307,6 @@ try {
     Invoke-Git -ArgList @('worktree', 'prune') -Dir $workDir -MustSucceed $false
     Write-Host "branch-sync:workspace=kept for next run ($workDir)"
 
-    # Every branch has now been handled (pushed, skipped or failed): nothing is left to resume.
-    Complete-RunState -RepoDir $workDir
-
     $hasFailures = @($script:state.conflicts).Count -gt 0 -or
         @($script:state.testFails).Count -gt 0 -or
         @($script:state.errors).Count -gt 0 -or
@@ -4686,6 +5329,19 @@ try {
         [void]$script:state.commentFails.Add('report-issue')
         Write-Host "::warning::could not update tracked report: $($_.Exception.Message)"
     }
+
+    # Mail the run summary (and its report) to the developers involved. Best-effort: a send
+    # failure is a warning and never changes a branch result.
+    try {
+        Send-SummaryEmail -ReportPath $script:lastReportPath
+    }
+    catch {
+        Write-Host "::warning::could not send summary email: $($_.Exception.Message)"
+        Write-Log -Label 'email-failed' -Object @{ kind = 'summary'; error = $_.Exception.Message }
+    }
+
+    # Every branch has now been handled (pushed, skipped or failed): nothing is left to resume.
+    Complete-RunState -RepoDir $workDir
 
     Write-Host ""
     Write-Host '=== branch-sync summary ==='
@@ -4817,6 +5473,13 @@ catch {
         catch {
             Write-Host "::warning::could not write crash report: $($_.Exception.Message)"
         }
+    }
+    # Tell the developers involved that the run crashed. Best-effort only.
+    try {
+        Send-SummaryEmail -ReportPath $script:lastReportPath
+    }
+    catch {
+        Write-Host "::warning::could not send crash summary email: $($_.Exception.Message)"
     }
     exit 1
 }
