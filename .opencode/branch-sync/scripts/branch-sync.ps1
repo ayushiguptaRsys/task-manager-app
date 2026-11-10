@@ -64,6 +64,9 @@ $script:emailPasswordEnv      = 'BRANCH_SYNC_SMTP_PASSWORD'
 $script:emailDomain           = ''
 $script:emailRecipients       = @{}
 $script:emailDefaultRecipient = ''
+# Extra addresses always copied (CC) on every conflict and run-summary email, in addition to
+# the resolved developer/owner. Configured by a person via email.cc (a list, any length).
+$script:emailCc               = New-Object System.Collections.Generic.List[string]
 $script:emailSubjectPrefix    = '[branch-sync]'
 $script:emailAttachReport     = $true
 # Send one run-summary email to the developers involved after the run. Only takes effect when
@@ -2448,6 +2451,23 @@ function Test-EmailAddress {
     return $Value.Trim() -match '^[^@\s]+@[^@\s]+\.[^@\s]+$'
 }
 
+function Get-EmailCcRecipients {
+    # Returns the configured email.cc addresses that are valid, de-duplicated (case-insensitive).
+    # These are CC'd on every conflict and summary email, in addition to the developer/owner.
+    $list = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    foreach ($addr in @($script:emailCc)) {
+        $text = [string]$addr
+        if (-not (Test-EmailAddress $text)) { continue }
+        $text = $text.Trim()
+        $key = $text.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $list.Add($text)
+    }
+    return @($list)
+}
+
 function Get-GitConfiguredEmail {
     # Fallback sender identity for local runs: the repo's configured git user.
     # Bot identities are ignored because they cannot authenticate to SMTP.
@@ -2651,7 +2671,8 @@ function Send-OutlookMail {
         [string[]]$To,
         [string]$Subject,
         [string]$Body,
-        [string[]]$Attachments = @()
+        [string[]]$Attachments = @(),
+        [string[]]$Cc = @()
     )
     $outlook = $null
     $mail = $null
@@ -2659,6 +2680,7 @@ function Send-OutlookMail {
         $outlook = New-Object -ComObject Outlook.Application
         $mail = $outlook.CreateItem(0)
         $mail.To = (@($To) -join ';')
+        if (@($Cc).Count -gt 0) { $mail.CC = (@($Cc) -join ';') }
         $mail.Subject = $Subject
         $mail.Body = $Body
         foreach ($attachmentPath in @($Attachments)) {
@@ -2685,10 +2707,17 @@ function Send-BranchSyncMail {
         [string[]]$To,
         [string]$Subject,
         [string]$Body,
-        [string[]]$Attachments = @()
+        [string[]]$Attachments = @(),
+        [string[]]$Cc = @()
     )
     $validTo = @($To | Where-Object { Test-EmailAddress $_ } | Select-Object -Unique)
-    if ($validTo.Count -eq 0) { return $false }
+    $validCc = @($Cc | Where-Object { Test-EmailAddress $_ } | Select-Object -Unique)
+    if ($validCc.Count -gt 0) {
+        $toSet = @{}
+        foreach ($a in $validTo) { $toSet[([string]$a).Trim().ToLowerInvariant()] = $true }
+        $validCc = @($validCc | Where-Object { -not $toSet.ContainsKey(([string]$_).Trim().ToLowerInvariant()) })
+    }
+    if ($validTo.Count -eq 0 -and $validCc.Count -eq 0) { return $false }
 
     $password = ''
     if ($script:emailPasswordEnv) {
@@ -2702,7 +2731,7 @@ function Send-BranchSyncMail {
     if (-not $useSmtp) {
         if (Test-OutlookAvailable) {
             Write-Host 'branch-sync:email-delivery=outlook'
-            return (Send-OutlookMail -To $validTo -Subject $Subject -Body $Body -Attachments $Attachments)
+            return (Send-OutlookMail -To $validTo -Subject $Subject -Body $Body -Attachments $Attachments -Cc $validCc)
         }
         throw 'No usable SMTP credentials and Outlook is not available on this machine.'
     }
@@ -2714,6 +2743,7 @@ function Send-BranchSyncMail {
         $mail = New-Object -TypeName System.Net.Mail.MailMessage
         $mail.From = New-Object -TypeName System.Net.Mail.MailAddress -ArgumentList $script:emailFrom
         foreach ($address in $validTo) { $mail.To.Add($address) }
+        foreach ($address in $validCc) { $mail.CC.Add($address) }
         $mail.Subject = $Subject
         $mail.Body = $Body
         $mail.IsBodyHtml = $false
@@ -2869,12 +2899,13 @@ function Send-ConflictEmail {
         foreach ($summaryAttachment in @(Get-SummaryAttachments -Branch $Branch)) { $attachments.Add($summaryAttachment) }
     }
 
+    $cc = @(Get-EmailCcRecipients)
     try {
-        $sent = Send-BranchSyncMail -To @($to) -Subject $subject -Body $body -Attachments @($attachments)
+        $sent = Send-BranchSyncMail -To @($to) -Cc $cc -Subject $subject -Body $body -Attachments @($attachments)
     }
     catch {
         Write-Host "::warning::conflict email failed for $Branch`: $($_.Exception.Message)"
-        Write-Log -Label 'email-failed' -Object @{ kind = 'conflict'; branch = $Branch; source = $Source; to = $to; error = $_.Exception.Message }
+        Write-Log -Label 'email-failed' -Object @{ kind = 'conflict'; branch = $Branch; source = $Source; to = $to; cc = $cc; error = $_.Exception.Message }
         return
     }
     if (-not $sent) {
@@ -2882,8 +2913,9 @@ function Send-ConflictEmail {
         Write-Log -Label 'email-no-recipient' -Object @{ branch = $Branch; source = $Source }
         return
     }
-    Write-Host "branch-sync:email=sent conflict $sentKey -> $to"
-    Write-Log -Label 'email-sent' -Object @{ kind = 'conflict'; branch = $Branch; source = $Source; to = $to; attachments = @($attachments) }
+    $ccText = if (@($cc).Count -gt 0) { " (cc: $(@($cc) -join ', '))" } else { '' }
+    Write-Host "branch-sync:email=sent conflict $sentKey -> $to$ccText"
+    Write-Log -Label 'email-sent' -Object @{ kind = 'conflict'; branch = $Branch; source = $Source; to = $to; cc = $cc; attachments = @($attachments) }
     try { Set-NodeState -Branch $Branch -Fields @{ emailSentFor = $sentKey; emailSentTo = $to } }
     catch { Write-Host "::warning::could not record conflict email state for $Branch`: $($_.Exception.Message)" }
 }
@@ -2934,9 +2966,10 @@ function Send-SummaryEmail {
     if ((Test-EmailAddress $script:emailDefaultRecipient) -and -not $seen.ContainsKey($script:emailDefaultRecipient.ToLower())) {
         $recipients.Add($script:emailDefaultRecipient.Trim())
     }
+    $ccRecipients = @(Get-EmailCcRecipients)
 
-    if ($recipients.Count -eq 0) {
-        Write-Host '::warning::no recipient for the branch-sync summary email; set email.recipients or email.defaultRecipient'
+    if ($recipients.Count -eq 0 -and $ccRecipients.Count -eq 0) {
+        Write-Host '::warning::no recipient for the branch-sync summary email; set email.recipients, email.defaultRecipient or email.cc'
         Write-Log -Label 'email-summary-no-recipient' -Object @{ runId = $script:runId }
         return
     }
@@ -2971,11 +3004,11 @@ function Send-SummaryEmail {
     }
 
     try {
-        $sent = Send-BranchSyncMail -To @($recipients) -Subject $subject -Body $body -Attachments @($attachments)
+        $sent = Send-BranchSyncMail -To @($recipients) -Cc $ccRecipients -Subject $subject -Body $body -Attachments @($attachments)
     }
     catch {
         Write-Host "::warning::summary email failed: $($_.Exception.Message)"
-        Write-Log -Label 'email-failed' -Object @{ kind = 'summary'; runId = $script:runId; to = @($recipients); error = $_.Exception.Message }
+        Write-Log -Label 'email-failed' -Object @{ kind = 'summary'; runId = $script:runId; to = @($recipients); cc = $ccRecipients; error = $_.Exception.Message }
         return
     }
     if (-not $sent) {
@@ -2983,8 +3016,9 @@ function Send-SummaryEmail {
         Write-Log -Label 'email-summary-no-recipient' -Object @{ runId = $script:runId }
         return
     }
-    Write-Host "branch-sync:email=sent summary -> $(@($recipients) -join ', ')"
-    Write-Log -Label 'email-sent' -Object @{ kind = 'summary'; runId = $script:runId; to = @($recipients); attachments = @($attachments) }
+    $ccText = if (@($ccRecipients).Count -gt 0) { " (cc: $(@($ccRecipients) -join ', '))" } else { '' }
+    Write-Host "branch-sync:email=sent summary -> $(@($recipients) -join ', ')$ccText"
+    Write-Log -Label 'email-sent' -Object @{ kind = 'summary'; runId = $script:runId; to = @($recipients); cc = $ccRecipients; attachments = @($attachments) }
     try {
         if ($script:runState) {
             $script:runState.summaryEmailSentFor = $sentKey
@@ -4252,6 +4286,24 @@ try {
                             if (-not [string]::IsNullOrWhiteSpace([string]$prop.Value)) {
                                 $script:emailRecipients[[string]$prop.Name] = [string]$prop.Value
                             }
+                        }
+                    }
+                    # email.cc: extra addresses CC'd on every conflict and summary email. Accepts a
+                    # JSON array of addresses (one address per element). Invalid entries are ignored.
+                    if ($em.PSObject.Properties['cc'] -and $null -ne $em.cc) {
+                        $script:emailCc = New-Object System.Collections.Generic.List[string]
+                        $seenCc = @{}
+                        foreach ($addr in @($em.cc)) {
+                            $text = [string]$addr
+                            if (-not (Test-EmailAddress $text)) { continue }
+                            $text = $text.Trim()
+                            $key = $text.ToLowerInvariant()
+                            if ($seenCc.ContainsKey($key)) { continue }
+                            $seenCc[$key] = $true
+                            $script:emailCc.Add($text)
+                        }
+                        if ($script:emailCc.Count -gt 0) {
+                            Write-Host ("branch-sync:email-cc={0}" -f (@($script:emailCc) -join ', '))
                         }
                     }
                 }

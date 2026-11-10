@@ -185,6 +185,8 @@ Settings are resolved dynamically when left empty, so nothing has to be hardcode
 4. `domain` — `email.domain`, then the sender address domain.
 5. Recipients — dynamic as described above; `recipients`, `domain`, and `defaultRecipient` are optional.
 
+**Extra recipients (`email.cc`):** `email.defaultRecipient` holds exactly one address. To notify several people in addition to the developer, set `email.cc` to a JSON array of individual addresses, for example `"cc": ["lead@company.com", "qa@company.com"]`. These addresses are CC'd on **every** conflict email and **every** run-summary email, next to the resolved developer/owner; duplicates and addresses already in the `To` list are removed automatically, and invalid entries are ignored (logged as `branch-sync:email-cc=...` when loaded). A single distribution/group address in `defaultRecipient` also reaches many people without listing them.
+
 The password is never derived; it is read from the environment variable named by `credentialPasswordEnv` (default `BRANCH_SYNC_SMTP_PASSWORD`). In GitHub Actions that value comes from the `BRANCH_SYNC_SMTP_PASSWORD` repository secret, and the optional sender/host overrides come from the `BRANCH_SYNC_EMAIL_FROM` / `BRANCH_SYNC_SMTP_HOST` repository variables.
 
 **No-password fallback (local Windows only):** when SMTP has no usable host/sender or no password, the script sends through the signed-in **Outlook** profile via COM. It uses Outlook's default account as the sender, so no SMTP host, user, or password is needed. Outlook may show a security prompt ("A program is trying to send an email on your behalf"); if it blocks the send, the failure is logged as a warning. This path is not available in GitHub Actions.
