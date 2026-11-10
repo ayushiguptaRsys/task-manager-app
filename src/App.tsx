@@ -5,7 +5,7 @@ function App() {
   return (
     <>
       Demo On 5 Nov 2026
-      <button>Sync email testing</button>
+      <button>Sync email to calendar</button>
       <Test />
     </>
   );
