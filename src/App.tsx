@@ -4,8 +4,8 @@ import Test from "./Test";
 function App() {
   return (
     <>
-      sync branches-same line-pushed
-      <button>Sync</button>
+      Demo On 5 Nov 2026
+      <button>Sync email to calendar</button>
       <Test />
     </>
   );
