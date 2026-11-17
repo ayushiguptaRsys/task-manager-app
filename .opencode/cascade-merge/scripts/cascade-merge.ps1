@@ -2495,6 +2495,23 @@ function Get-ConflictRecipient {
     return $null
 }
 
+function Get-RunnerEmail {
+    # The person who started this run gets every conflict and summary email too.
+    # GitHub run: GITHUB_ACTOR (who merged into main or clicked Run workflow), mapped like a PR author.
+    # Local run: the repo's git user.email.
+    if ([string]$env:GITHUB_ACTIONS -eq 'true') {
+        $login = ([string]$env:GITHUB_ACTOR).Trim()
+        if (-not $login -or $login -match '\[bot\]$') { return $null }
+        if ($script:emailRecipients -and $script:emailRecipients.ContainsKey($login)) {
+            $mapped = [string]$script:emailRecipients[$login]
+            if (Test-EmailAddress $mapped) { return $mapped.Trim() }
+        }
+        if ($script:emailDomain) { return ("{0}@{1}" -f $login, $script:emailDomain) }
+        return $null
+    }
+    return (Get-GitConfiguredEmail)
+}
+
 function Test-OutlookAvailable {
     # No-password delivery path for a workstation with Outlook signed in.
     foreach ($key in @(
@@ -2692,14 +2709,22 @@ function Send-ConflictEmail {
         return
     }
 
-    $to = Get-ConflictRecipient -Node $Node -Branch $Branch
-    if (-not $to) {
+    $developer = Get-ConflictRecipient -Node $Node -Branch $Branch
+    $runner = Get-RunnerEmail
+    $toList = New-Object System.Collections.Generic.List[string]
+    foreach ($address in @($developer, $runner)) {
+        if (-not (Test-EmailAddress $address)) { continue }
+        $address = $address.Trim()
+        if (@($toList | Where-Object { $_ -ieq $address }).Count -eq 0) { $toList.Add($address) }
+    }
+    if ($toList.Count -eq 0) {
         Write-Host "::warning::no recipient for conflict email ($Source -> $Branch); set email.recipients or email.defaultRecipient"
         Write-Log -Label 'email-no-recipient' -Object @{ branch = $Branch; source = $Source }
         return
     }
+    $to = $toList -join ', '
     # Remember the developer so the run-summary email reaches the same person.
-    if (-not $script:summaryRecipients.Contains($to)) { $script:summaryRecipients.Add($to) }
+    if ($developer -and -not $script:summaryRecipients.Contains($developer)) { $script:summaryRecipients.Add($developer) }
 
     $subject = '{0} Conflict: {1} -> {2}' -f $script:emailSubjectPrefix, $Source, $Branch
     $logPath = [string](Get-ConflictLogPath)
@@ -2747,7 +2772,7 @@ function Send-ConflictEmail {
 
     $cc = @(Get-EmailCcRecipients)
     try {
-        $sent = Send-CascadeMergeMail -To @($to) -Cc $cc -Subject $subject -Body $body -Attachments @($attachments)
+        $sent = Send-CascadeMergeMail -To @($toList) -Cc $cc -Subject $subject -Body $body -Attachments @($attachments)
     }
     catch {
         Write-Host "::warning::conflict email failed for $Branch`: $($_.Exception.Message)"
@@ -2810,7 +2835,13 @@ function Send-SummaryEmail {
         }
     }
     if ((Test-EmailAddress $script:emailDefaultRecipient) -and -not $seen.ContainsKey($script:emailDefaultRecipient.ToLower())) {
+        $seen[$script:emailDefaultRecipient.ToLower()] = $true
         $recipients.Add($script:emailDefaultRecipient.Trim())
+    }
+    $runner = Get-RunnerEmail
+    if ((Test-EmailAddress $runner) -and -not $seen.ContainsKey($runner.Trim().ToLower())) {
+        $seen[$runner.Trim().ToLower()] = $true
+        $recipients.Add($runner.Trim())
     }
     $ccRecipients = @(Get-EmailCcRecipients)
 

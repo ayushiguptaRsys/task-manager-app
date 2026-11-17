@@ -346,16 +346,29 @@ Email is **on** in this repo. The same emails are sent when you start the tool b
 
 | Email              | When it is sent                                 | Who gets it                                                | What is attached                 |
 | ------------------ | ----------------------------------------------- | ---------------------------------------------------------- | -------------------------------- |
-| **Conflict email** | Right away, when the tool can't fix a conflict. | The developer of that branch.                              | The conflict log and the report. |
-| **Summary email**  | Once, at the end of the run.                    | Every developer whose branch was updated or had a problem. | The report.                      |
+| **Conflict email** | Right away, when the tool can't fix a conflict. | The developer of that branch, and the person who started the run. | The conflict log and the report. |
+| **Summary email**  | Once, at the end of the run.                    | Every developer whose branch was updated or had a problem, and the person who started the run. | The report. |
 
 If the run had no branches to update, no summary email is sent.
 
-### 12.2 How it finds the developer
+### 12.2 Who gets the emails
+
+**The developer of the branch:**
 
 1. The person who opened the PR for that branch.
 2. If there is no PR: the first person who made a commit on that branch.
 3. If it still finds nobody: the address in `email.defaultRecipient`.
+
+**The person who started the run:**
+
+- Started by hand: the email in your git settings (`git config user.email`).
+- Started by GitHub: the person who merged the PR into `main`, or who clicked **Run workflow**.
+
+**How a GitHub user becomes an email address:** the tool joins the GitHub username and the company domain. For example, `ravi` becomes `ravi@company.com`. If someone's GitHub username is different from their email name, add them to `email.recipients`:
+
+```json
+"recipients": { "ravi-gh": "ravi.kumar@company.com" }
+```
 
 **Send a copy to more people:** add their addresses to `email.cc`. They get a copy of every email.
 
@@ -372,7 +385,7 @@ People get the emails in their Outlook inbox in both cases. Only the way the too
 | **You, on your computer** | Through your Outlook. | Outlook must be open and signed in. No password. |
 | **GitHub** | Through the company mail server. GitHub's computers have no Outlook, so the tool must log in to the mail server. | The 3 values below, added once on GitHub. |
 
-**Set up email for GitHub runs (one time).** One person with admin access to the repository does this once. Nobody else needs to do anything: the tool finds each developer's email address by itself (see [section 12.2](#122-how-it-finds-the-developer)), and all emails from GitHub runs are sent from this one mailbox.
+**Set up email for GitHub runs (one time).** One person with admin access to the repository does this once. Nobody else needs to do anything: the tool finds each developer's email address by itself (see [section 12.2](#122-who-gets-the-emails)), and all emails from GitHub runs are sent from this one mailbox.
 
 On GitHub, open the repository, then **Settings** → **Secrets and variables** → **Actions**, and add:
 
