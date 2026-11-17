@@ -1,10 +1,9 @@
 ﻿[CmdletBinding()]
 param(
     [switch]$DryRun,
-    [switch]$AssumeYes,
-    # Continue an interrupted run (skips the "resume?" question).
+    # Continue an interrupted run. This is also what happens when neither -Resume nor -Fresh is given.
     [switch]$Resume,
-    # Discard any interrupted run and start over (skips the "resume?" question).
+    # Discard any interrupted run and start over.
     [switch]$Fresh,
     # Only put back the branch and stashed changes left by a killed run, then exit (no sync).
     [switch]$RestoreOnly
@@ -13,7 +12,6 @@ param(
 if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     $pass = @('-NoProfile', '-STA', '-File', $PSCommandPath)
     if ($DryRun) { $pass += '-DryRun' }
-    if ($AssumeYes) { $pass += '-AssumeYes' }
     if ($Resume) { $pass += '-Resume' }
     if ($Fresh) { $pass += '-Fresh' }
     if ($RestoreOnly) { $pass += '-RestoreOnly' }
@@ -28,13 +26,13 @@ try { [Console]::Out.AutoFlush = $true } catch { }
 
 $script:mainBranch    = ''
 $script:releasePrefix = ''
-# Where state, lock, reports and the live summary live. Normally the .opencode\branch-sync folder next
+# Where state, lock, reports and the live summary live. Normally the .opencode\cascade-merge folder next
 # to this script. The supervisor runs a private copy of the script outside the repo (so it survives the
-# run switching branches) and points BRANCH_SYNC_HOME back at the real folder.
-$script:homeRoot      = if (-not [string]::IsNullOrWhiteSpace($env:BRANCH_SYNC_HOME)) { $env:BRANCH_SYNC_HOME } else { Split-Path $PSScriptRoot -Parent }
+# run switching branches) and points CASCADE_MERGE_HOME back at the real folder.
+$script:homeRoot      = if (-not [string]::IsNullOrWhiteSpace($env:CASCADE_MERGE_HOME)) { $env:CASCADE_MERGE_HOME } else { Split-Path $PSScriptRoot -Parent }
 # Read the real project config even when the supervisor launches a private runtime copy.
-$script:configPath    = Join-Path $script:homeRoot 'config\branch-sync.json'
-$script:buildRoot   = Join-Path $env:TEMP ("branch-sync-build-" + ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+$script:configPath    = Join-Path $script:homeRoot 'config\cascade-merge.json'
+$script:buildRoot   = Join-Path $env:TEMP ("cascade-merge-build-" + ([guid]::NewGuid().ToString('N').Substring(0, 8)))
 $script:testCmd     = 'node node_modules/jest/node_modules/jest-cli/bin/jest.js --coverage=false --watchAll=false'
 $script:useTestCommand = $false
 $script:stepSummary   = $env:GITHUB_STEP_SUMMARY
@@ -42,8 +40,6 @@ $script:mainSha       = $env:GITHUB_SHA
 $script:token         = $null
 $script:skipPush      = $false
 $script:skipComments  = $false
-$script:promptBeforePush = $true
-$script:promptBeforeRun = $false
 $script:pauseBetweenBranchesSec = 5
 $script:skipPrefixes  = @()
 $script:exclude          = @()
@@ -60,14 +56,14 @@ $script:emailSmtpPort         = 587
 $script:emailUseSsl           = $true
 $script:emailFrom             = ''
 $script:emailCredentialUser   = ''
-$script:emailPasswordEnv      = 'BRANCH_SYNC_SMTP_PASSWORD'
+$script:emailPasswordEnv      = 'CASCADE_MERGE_SMTP_PASSWORD'
 $script:emailDomain           = ''
 $script:emailRecipients       = @{}
 $script:emailDefaultRecipient = ''
 # Extra addresses always copied (CC) on every conflict and run-summary email, in addition to
 # the resolved developer/owner. Configured by a person via email.cc (a list, any length).
 $script:emailCc               = New-Object System.Collections.Generic.List[string]
-$script:emailSubjectPrefix    = '[branch-sync]'
+$script:emailSubjectPrefix    = '[cascade-merge]'
 $script:emailAttachReport     = $true
 # Send one run-summary email to the developers involved after the run. Only takes effect when
 # email.enabled is true; it never turns email on by itself.
@@ -76,8 +72,8 @@ $script:summaryRecipients      = New-Object System.Collections.Generic.List[stri
 $script:branchAuthors          = @{}
 $script:lastReportPath         = $null
 $script:lastTestOutput   = $null
-$script:wsDir         = Join-Path $env:TEMP 'branch-sync-store'
-$script:npmRoot       = Join-Path $env:TEMP 'branch-sync-npm'
+$script:wsDir         = Join-Path $env:TEMP 'cascade-merge-store'
+$script:npmRoot       = Join-Path $env:TEMP 'cascade-merge-npm'
 $script:useIsolatedClone = $false
 $script:usingLocalRepo = $false
 $script:localRepoRoot  = $null
@@ -85,15 +81,14 @@ $script:originalHead   = $null
 $script:didStash       = $false
 $script:autoStashRef   = $null
 $script:jestHelper     = $null
-$script:assumeYes      = $AssumeYes.IsPresent
 $script:FailedExit    = 7
 $script:reportEnabled = $true
-    $script:reportTitle   = 'Branch Sync Report'
+    $script:reportTitle   = 'Cascade Merge Report'
     $script:reportHistory = 20
     $script:reportFile    = $null
-    $script:sessionReportFile = 'branch-sync-session-report.md'
+    $script:sessionReportFile = 'cascade-merge-session-report.md'
     $script:reportDateWise = $false
-$script:liveSummaryFile   = 'branch-sync-live-summary.md'
+$script:liveSummaryFile   = 'cascade-merge-live-summary.md'
 $script:conflictLogPath   = $null
 $script:liveSummaryStatus = 'in-progress'
 $script:liveSummaryNote   = ''
@@ -119,28 +114,26 @@ $script:state = @{
 }
 $script:abortSync = $false
 
-# --- resume / lock / timeout settings (see "Resume" in .opencode/agent/branch-sync.md) ----
+# --- resume / lock / timeout settings (see "Resume" in .opencode/agent/cascade-merge.md) ----
 $script:runId            = $null     # id of the current (or resumed) run
 $script:runState         = $null     # in-memory copy of state/run-state.json (null in dry-run)
 $script:resuming         = $false    # true when continuing an interrupted run
 $script:lockHeld         = $false    # true once this process owns state/run.lock
 $script:discardedNodes   = $null     # saved nodes thrown away by -Fresh (cleaned after workspace init)
-$script:reuseApproval    = $true     # on resume, reuse a push approval for the exact same commit
 $script:testTimeoutSec   = 1800      # a test run longer than this is killed and the branch marked failed
 $script:testParallel     = 2         # how many branches in one wave run tests at the same time
 $script:parallelJestPids = New-Object System.Collections.Generic.List[int]
 $script:mergeTimeoutSec  = 600       # a merge longer than this is killed and the branch marked failed
-$script:answerIndex      = 0         # BRANCH_SYNC_ANSWERS cursor (test hook)
 $script:preserveWt       = [System.Collections.ArrayList]@()   # worktrees with a merge in conflict, kept if interrupted
 $script:conflictInFlight = $null     # branch whose conflict is being resolved right now
-$script:mergeWtRoot = Join-Path $env:TEMP ("branch-sync-wt-" + ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+$script:mergeWtRoot = Join-Path $env:TEMP ("cascade-merge-wt-" + ([guid]::NewGuid().ToString('N').Substring(0, 8)))
 $script:liveWorktrees = New-Object System.Collections.ArrayList
 $script:syncRepoDir = $null
 
 function Write-Step {
     param([string]$Message)
     Write-Host ""
-    Write-Host "== branch-sync: $Message =="
+    Write-Host "== cascade-merge: $Message =="
 }
 
 function Write-Log {
@@ -155,37 +148,19 @@ function Write-Log {
     if ($json -and $json.Length -gt 1500) {
         $json = $json.Substring(0, 1500) + '...(truncated)'
     }
-    Write-Host "branch-sync:$Label=$json"
+    Write-Host "cascade-merge:$Label=$json"
     try { [Console]::Out.Flush() } catch { }
 }
 
-function Test-AssumeYes {
-    if ($script:assumeYes) { return $true }
-    $v = [string]$env:BRANCH_SYNC_ASSUME_YES
-    return ($v -match '^(1|true|yes|y)$')
-}
-
 # --- test hooks (inert unless the environment variables are set) -------------
-# BRANCH_SYNC_ANSWERS="y,y,n"   answers prompts in order for tests
-# BRANCH_SYNC_CRASH_AT="<name>"  hard-kills the process (no finally) at that named point
-# BRANCH_SYNC_THROW_AT="<branch>" throws an unexpected error while processing that branch
-
-function Get-ScriptedAnswer {
-    $raw = [string]$env:BRANCH_SYNC_ANSWERS
-    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
-    $list = @($raw -split '[,;\s]+' | Where-Object { $_ -ne '' })
-    $ans = 'n'
-    if ($script:answerIndex -lt $list.Count) { $ans = [string]$list[$script:answerIndex] }
-    $script:answerIndex++
-    if ($ans -match '^(y|yes)$') { return 'y' }
-    return 'n'
-}
+# CASCADE_MERGE_CRASH_AT="<name>"  hard-kills the process (no finally) at that named point
+# CASCADE_MERGE_THROW_AT="<branch>" throws an unexpected error while processing that branch
 
 function Test-CrashPoint {
     param([string]$Name)
-    $at = [string]$env:BRANCH_SYNC_CRASH_AT
+    $at = [string]$env:CASCADE_MERGE_CRASH_AT
     if (-not [string]::IsNullOrWhiteSpace($at) -and $at -eq $Name) {
-        Write-Host "branch-sync:TEST-CRASH at $Name"
+        Write-Host "cascade-merge:TEST-CRASH at $Name"
         try { [Console]::Out.Flush() } catch { }
         [Environment]::Exit(137)
     }
@@ -193,130 +168,9 @@ function Test-CrashPoint {
 
 function Test-ThrowPoint {
     param([string]$Branch)
-    $at = [string]$env:BRANCH_SYNC_THROW_AT
+    $at = [string]$env:CASCADE_MERGE_THROW_AT
     if (-not [string]::IsNullOrWhiteSpace($at) -and $at -eq $Branch) {
         throw "injected test failure on '$Branch'"
-    }
-}
-
-function Read-SyncConfirm {
-    # -NoEcho: the caller has already printed the text to the terminal.
-    param([string]$Prompt, [switch]$NoEcho)
-    if ($script:dryRun) {
-        $Prompt = "[dry-run - nothing will be pushed]`n`n" + $Prompt
-    }
-    if (-not $NoEcho) { Write-Host $Prompt }
-    try { [Console]::Out.Flush() } catch { }
-    $scripted = Get-ScriptedAnswer
-    if ($null -ne $scripted) {
-        Write-Host ("branch-sync:confirm={0} (scripted)" -f $scripted)
-        return $scripted
-    }
-    try {
-        $answer = Read-Host 'Enter y or n'
-        if ([string]$answer -match '^(y|yes)$') {
-            Write-Host 'branch-sync:confirm=y (terminal)'
-            return 'y'
-        }
-        Write-Host 'branch-sync:confirm=n (terminal/default)'
-        return 'n'
-    }
-    catch {
-        Write-Host 'branch-sync:confirm=n (terminal unavailable; safe default)'
-        return 'n'
-    }
-}
-
-function Read-SyncChoice {
-    param(
-        [string]$Title,
-        [string]$Message,
-        [string]$AcceptText,
-        [string]$DeclineText,
-        [bool]$StayOnTop = $true
-    )
-    if ($script:dryRun) {
-        $Message = "[dry-run - nothing will be pushed]`n`n" + $Message
-    }
-    Write-Host $Message
-    try { [Console]::Out.Flush() } catch { }
-    $scripted = Get-ScriptedAnswer
-    if ($null -ne $scripted) {
-        Write-Host ("branch-sync:confirm={0} (scripted, terminal choice)" -f $scripted)
-        return $scripted
-    }
-    $choicePrompt = "{0}`n`nEnter y for '{1}' or n for '{2}':" -f $Message, $AcceptText, $DeclineText
-    $choice = Read-SyncConfirm -Prompt $choicePrompt -NoEcho
-    if ($choice -eq 'y') {
-        Write-Host ("branch-sync:choice={0} (terminal)" -f $AcceptText)
-        return 'y'
-    }
-    Write-Host ("branch-sync:choice={0} (terminal/default)" -f $DeclineText)
-    return 'n'
-}
-
-function Get-VsCodeExe {
-    $candidates = [System.Collections.Generic.List[string]]::new()
-    foreach ($name in @('code', 'code.cmd')) {
-        $cmd = Get-Command $name -ErrorAction SilentlyContinue
-        if ($cmd -and $cmd.Source) {
-            $src = [string]$cmd.Source
-            if ($src -match '(?i)[\\/]cursor[\\/]') { continue }
-            [void]$candidates.Add($src)
-        }
-    }
-    $candidates.Add((Join-Path $env:LOCALAPPDATA 'Programs\Microsoft VS Code\Code.exe'))
-    $candidates.Add((Join-Path $env:LOCALAPPDATA 'Programs\Microsoft VS Code\bin\code.cmd'))
-    $candidates.Add((Join-Path ${env:ProgramFiles} 'Microsoft VS Code\Code.exe'))
-    $candidates.Add((Join-Path ${env:ProgramFiles} 'Microsoft VS Code\bin\code.cmd'))
-    $candidates.Add((Join-Path ${env:ProgramFiles(x86)} 'Microsoft VS Code\Code.exe'))
-    foreach ($path in $candidates) {
-        if (-not $path -or -not (Test-Path -LiteralPath $path)) { continue }
-        if ($path -match '(?i)[\\/]cursor[\\/]') { continue }
-        if ($path -like '*.cmd') {
-            $exe = Join-Path (Split-Path (Split-Path $path)) 'Code.exe'
-            if (Test-Path -LiteralPath $exe) { return $exe }
-            return $path
-        }
-        return $path
-    }
-    return $null
-}
-
-function Open-FilesInVsCode {
-    param(
-        [string]$WorkDir,
-        [string[]]$FullPaths
-    )
-    # Test hook: with scripted answers (BRANCH_SYNC_ANSWERS) no editor window is ever opened.
-    if (-not [string]::IsNullOrWhiteSpace($env:BRANCH_SYNC_ANSWERS)) {
-        Write-Host 'branch-sync: (test hook) editor not opened'
-        return $false
-    }
-    $exe = Get-VsCodeExe
-    if (-not $exe) {
-        Write-Host 'branch-sync: VS Code not found (Code.exe / code.cmd)'
-        return $false
-    }
-    Write-Host ("branch-sync: vscode={0}" -f $exe)
-    $argItems = @('--new-window', '--disable-workspace-trust', $WorkDir) + $FullPaths
-    $quoted = @($argItems | ForEach-Object {
-            if ($_ -match '\s') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
-        })
-    $argLine = $quoted -join ' '
-    Write-Host ("branch-sync: vscode-args={0}" -f $argLine)
-    $previousEap = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        Start-Process -FilePath $exe -ArgumentList $argLine -WorkingDirectory $WorkDir | Out-Null
-        return $true
-    }
-    catch {
-        Write-Host ("branch-sync: vscode-start-failed={0}" -f $_.Exception.Message)
-        return $false
-    }
-    finally {
-        $ErrorActionPreference = $previousEap
     }
 }
 
@@ -352,7 +206,7 @@ function Format-SummaryCodePair {
     return (@($Items) | ForEach-Object { '`' + $_.branch + '` -> `' + $_.base + '`' }) -join ', '
 }
 
-function Resolve-BranchSyncFilePath {
+function Resolve-CascadeMergeFilePath {
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
     if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }
@@ -361,7 +215,7 @@ function Resolve-BranchSyncFilePath {
 
 function Get-SyncSummaryMarkdown {
     $lines = @(
-        '## Branch sync',
+        '## Cascade merge',
         ''
     )
     $status = [string]$script:liveSummaryStatus
@@ -373,10 +227,6 @@ function Get-SyncSummaryMarkdown {
         $note = $script:liveSummaryNote
         if ([string]::IsNullOrWhiteSpace($note)) { $note = 'unexpected error' }
         $lines += "- **Result:** crashed - $note"
-        $lines += ''
-    }
-    elseif ($status -eq 'declined') {
-        $lines += '- **Result:** run declined at the pre-run confirmation prompt. No branches were changed.'
         $lines += ''
     }
     elseif ($status -eq 'paused') {
@@ -463,7 +313,7 @@ function Get-SyncSummaryMarkdown {
 function Write-LiveSyncSummary {
     if ([string]::IsNullOrWhiteSpace($script:liveSummaryFile)) { return }
     try {
-        $path = Resolve-BranchSyncFilePath -Path $script:liveSummaryFile
+        $path = Resolve-CascadeMergeFilePath -Path $script:liveSummaryFile
         $dir = Split-Path -Parent $path
         if (-not [string]::IsNullOrWhiteSpace($dir)) {
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -471,10 +321,10 @@ function Write-LiveSyncSummary {
         Set-Content -LiteralPath $path -Value (Get-SyncSummaryMarkdown) -Encoding utf8
         if (@($script:state.results).Count -gt 0) {
             $last = $script:state.results[-1]
-            Write-Host ("branch-sync:live-summary {0} {1} -> {2}" -f (Get-ResultKindLabel -Action $last.action), $last.source, $last.branch)
+            Write-Host ("cascade-merge:live-summary {0} {1} -> {2}" -f (Get-ResultKindLabel -Action $last.action), $last.source, $last.branch)
         }
         else {
-            Write-Host "branch-sync:live-summary-file=$path"
+            Write-Host "cascade-merge:live-summary-file=$path"
         }
     }
     catch {
@@ -497,7 +347,7 @@ function Add-BranchResult {
     })
     Write-LiveSyncSummary
     if ($script:pauseBetweenBranchesSec -gt 0) {
-        Write-Host ("branch-sync:pause={0}s before the next branch" -f $script:pauseBetweenBranchesSec)
+        Write-Host ("cascade-merge:pause={0}s before the next branch" -f $script:pauseBetweenBranchesSec)
         Start-Sleep -Milliseconds ([int]($script:pauseBetweenBranchesSec * 1000))
     }
 }
@@ -543,7 +393,7 @@ function Invoke-GithubApi {
     $headers = @{
         Authorization = "Bearer $($script:token)"
         Accept        = 'application/vnd.github+json'
-        'User-Agent'  = 'sobe-branch-sync'
+        'User-Agent'  = 'sobe-cascade-merge'
     }
     $params = @{
         Uri             = $uri
@@ -737,7 +587,7 @@ function Notify-Pr {
         return
     }
     try {
-        Add-PrComment -PrNumber ([int]$Node.Number) -Body "branch-sync: $Message"
+        Add-PrComment -PrNumber ([int]$Node.Number) -Body "cascade-merge: $Message"
         Write-Log -Label 'commented' -Object @{ pr = $Node.Number; branch = $Node.Branch; status = 'success' }
     }
     catch {
@@ -826,7 +676,7 @@ function Invoke-GitFetch {
     param([string]$Dir)
     $null = Invoke-Git -ArgList @('fetch', '--prune', 'origin') -Dir $Dir -MustSucceed $false
     if ($LASTEXITCODE -ne 0) {
-        Write-Host 'branch-sync:fetch=retry-without-prune'
+        Write-Host 'cascade-merge:fetch=retry-without-prune'
         $null = Invoke-Git -ArgList @('fetch', 'origin') -Dir $Dir -MustSucceed $true
     }
 }
@@ -838,7 +688,7 @@ function Invoke-GitFetch {
 # stranded. recovery.json persists what is needed to put everything back on the next run.
 
 function Get-RecoveryFilePath {
-    return (Resolve-BranchSyncFilePath -Path 'state\recovery.json')
+    return (Resolve-CascadeMergeFilePath -Path 'state\recovery.json')
 }
 
 function Save-RecoveryState {
@@ -858,7 +708,7 @@ function Save-RecoveryState {
         $tmp = $path + '.tmp'
         Set-Content -LiteralPath $tmp -Value ($obj | ConvertTo-Json) -Encoding utf8
         Move-Item -LiteralPath $tmp -Destination $path -Force
-        Write-Host "branch-sync:recovery-saved ($path)"
+        Write-Host "cascade-merge:recovery-saved ($path)"
     }
     catch {
         Write-Host "::warning::could not save recovery state: $($_.Exception.Message)"
@@ -887,13 +737,13 @@ function Restore-FromPreviousRun {
     }
     if ($null -eq $rec) { Clear-RecoveryState; return }
 
-    # Another branch-sync run may still be active on this repo: do not touch anything.
+    # Another cascade-merge run may still be active on this repo: do not touch anything.
     $oldPid = 0
     try { $oldPid = [int]$rec.pid } catch { $oldPid = 0 }
     if ($oldPid -gt 0 -and $oldPid -ne $PID) {
         $proc = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
         if ($proc -and $proc.ProcessName -match 'powershell|pwsh') {
-            Write-Host "::warning::another branch-sync run (pid $oldPid) appears to be active; skipping workspace recovery"
+            Write-Host "::warning::another cascade-merge run (pid $oldPid) appears to be active; skipping workspace recovery"
             return
         }
     }
@@ -906,7 +756,7 @@ function Restore-FromPreviousRun {
     }
 
     Write-Host ''
-    Write-Host 'branch-sync: a previous run did not finish cleanly - restoring your workspace first'
+    Write-Host 'cascade-merge: a previous run did not finish cleanly - restoring your workspace first'
     $head = [string]$rec.originalHead
     $stashRef = [string]$rec.stashRef
 
@@ -922,7 +772,7 @@ function Restore-FromPreviousRun {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($head)) {
-        Write-Host "branch-sync:recovery=checkout $head"
+        Write-Host "cascade-merge:recovery=checkout $head"
         Invoke-Git -ArgList @('checkout', '--quiet', $head) -Dir $dir -MustSucceed $false | Out-Null
         if ($LASTEXITCODE -ne 0) {
             Write-Host "::warning::recovery: could not check out '$head'. Run: git checkout $head"
@@ -936,14 +786,14 @@ function Restore-FromPreviousRun {
             if (([string]$hashes[$i]).Trim() -eq $stashRef) { $stashName = "stash@{$i}"; break }
         }
         if (-not $stashName) {
-            Write-Host 'branch-sync:recovery=stash not in stash list (already restored); nothing to apply'
+            Write-Host 'cascade-merge:recovery=stash not in stash list (already restored); nothing to apply'
         }
         else {
-            Write-Host "branch-sync:recovery=restore local changes from $stashName"
+            Write-Host "cascade-merge:recovery=restore local changes from $stashName"
             $applyOut = Invoke-Git -ArgList @('stash', 'apply', $stashRef) -Dir $dir -MustSucceed $false
             if ($LASTEXITCODE -eq 0) {
                 Invoke-Git -ArgList @('stash', 'drop', $stashName) -Dir $dir -MustSucceed $false | Out-Null
-                Write-Host 'branch-sync:recovery=done (your uncommitted changes are back)'
+                Write-Host 'cascade-merge:recovery=done (your uncommitted changes are back)'
             }
             else {
                 Write-Host '::warning::recovery: could not apply your stashed changes; they remain in the stash list'
@@ -960,11 +810,11 @@ function Restore-FromPreviousRun {
 #                       is gone (killed run) is "stale" and is taken over by the next run.
 # state/run-state.json: what the run has finished, per branch (phase + commit ids). A run that
 #                       did not finish leaves it behind so the next run can resume it.
-# refs/branch-sync/<runId>/<branch>: git ref that keeps a finished merge commit alive across
+# refs/cascade-merge/<runId>/<branch>: git ref that keeps a finished merge commit alive across
 #                       restarts, so a resume never has to redo (or re-resolve) that merge.
 
-function Get-RunStatePath { return (Resolve-BranchSyncFilePath -Path 'state\run-state.json') }
-function Get-RunLockPath  { return (Resolve-BranchSyncFilePath -Path 'state\run.lock') }
+function Get-RunStatePath { return (Resolve-CascadeMergeFilePath -Path 'state\run-state.json') }
+function Get-RunLockPath  { return (Resolve-CascadeMergeFilePath -Path 'state\run.lock') }
 
 function Test-RunnerProcessAlive {
     param([int]$ProcId, [string]$StartedAt)
@@ -1013,7 +863,7 @@ function Enter-RunLock {
                 $script:lockOwnerPid = $ownerPid
                 return $false
             }
-            Write-Host "branch-sync:lock=stale (previous owner pid $ownerPid is not running); taking over"
+            Write-Host "cascade-merge:lock=stale (previous owner pid $ownerPid is not running); taking over"
             Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
         }
     }
@@ -1037,12 +887,12 @@ function Exit-RunLock {
 # Windows Job Object helper. A process placed in a job takes every process it later starts with it,
 # even if an intermediate parent has exited (git -> hook shell -> sleep), so a hung step can be
 # killed completely by closing the job. Closing the handle kills everything still inside.
-if (-not ('BranchSyncJob' -as [type])) {
+if (-not ('CascadeMergeJob' -as [type])) {
     Add-Type -TypeDefinition @"
 using System;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
-public static class BranchSyncJob {
+public static class CascadeMergeJob {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr attrs, string name);
     [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int infoClass, IntPtr info, uint length);
     [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
@@ -1132,17 +982,17 @@ function Invoke-ProcessWithTimeout {
     $p = Start-Process @startParams
     [void]$p.Handle    # cache the handle so ExitCode stays readable after the process ends
     $jobKey = "proc:$($p.Id)"
-    try { [void][BranchSyncJob]::Assign($jobKey, $p.Handle) } catch { }
+    try { [void][CascadeMergeJob]::Assign($jobKey, $p.Handle) } catch { }
     if ($TimeoutSec -le 0) { $TimeoutSec = 86400 }
     if (-not $p.WaitForExit($TimeoutSec * 1000)) {
         Write-Host "::error::process '$FilePath' exceeded $TimeoutSec s; killing it"
-        try { [BranchSyncJob]::Release($jobKey) } catch { }
+        try { [CascadeMergeJob]::Release($jobKey) } catch { }
         Stop-ProcessTree -ProcId $p.Id
         try { [void]$p.WaitForExit(5000) } catch { }
         return @{ ExitCode = 124; TimedOut = $true }
     }
     $p.WaitForExit()
-    try { [BranchSyncJob]::Release($jobKey) } catch { }
+    try { [CascadeMergeJob]::Release($jobKey) } catch { }
     return @{ ExitCode = [int]$p.ExitCode; TimedOut = $false }
 }
 
@@ -1167,19 +1017,17 @@ function Save-RunState {
 }
 
 function Get-PhaseText {
-    # Keep in sync with the same map in branch-sync-supervised.ps1.
+    # Keep in sync with the same map in cascade-merge-supervised.ps1.
     param([string]$Phase)
     switch ($Phase) {
         'started'          { return 'started, not finished (will be redone)' }
         'merged'           { return 'merged, tests not run yet' }
         'tested'           { return 'merged and tests passed, not pushed yet' }
-        'approved'         { return 'push approved, not pushed yet' }
         'pushed'           { return 'DONE - pushed' }
         'up-to-date'       { return 'DONE - already up to date' }
-        'push-declined'    { return 'not pushed (you clicked No)' }
         'push-failed'      { return 'push failed' }
         'test-failed'      { return 'tests failed, not pushed' }
-        'conflict'         { return 'merge conflict, waiting for you' }
+        'conflict'         { return 'merge conflict, not finished' }
         'conflict-skipped' { return 'merge conflict, skipped' }
         'error'            { return 'error, skipped' }
         default            { return $Phase }
@@ -1242,7 +1090,7 @@ function Set-NodeState {
 function Get-CheckpointRef {
     param([string]$Branch)
     $safe = ($Branch -replace '[^A-Za-z0-9._/-]', '_')
-    return "refs/branch-sync/$($script:runId)/$safe"
+    return "refs/cascade-merge/$($script:runId)/$safe"
 }
 
 function Save-MergeCheckpoint {
@@ -1257,7 +1105,7 @@ function Save-MergeCheckpoint {
     if ($LASTEXITCODE -ne 0) { return }    # merge not finished: nothing to checkpoint
     Invoke-Git -ArgList @('update-ref', (Get-CheckpointRef -Branch $Node.Branch), $head) -Dir $WorkDir -MustSucceed $false | Out-Null
     Set-NodeState -Branch $Node.Branch -Fields @{ phase = 'merged'; mergeCommit = $head; wtPath = '' }
-    Write-Host "branch-sync:checkpoint=merged $($Node.Branch) $($head.Substring(0, [Math]::Min(7, $head.Length)))"
+    Write-Host "cascade-merge:checkpoint=merged $($Node.Branch) $($head.Substring(0, [Math]::Min(7, $head.Length)))"
 }
 
 function Clear-NodeCheckpoint {
@@ -1284,7 +1132,7 @@ function Get-ResumableCheckpoint {
     $saved = Get-NodeState -Branch $branch
     if ($null -eq $saved) { return $null }
     if ([string]$saved.source -ne [string]$Node.Source -or [string]$saved.baseSha -ne $BaseSha -or [string]$saved.sourceSha -ne $SourceSha) {
-        Write-Host "branch-sync:checkpoint-discarded $branch (origin moved since it was saved); redoing this branch from scratch"
+        Write-Host "cascade-merge:checkpoint-discarded $branch (origin moved since it was saved); redoing this branch from scratch"
         Clear-NodeCheckpoint -Branch $branch -RepoDir $RepoDir
         return $null
     }
@@ -1293,7 +1141,7 @@ function Get-ResumableCheckpoint {
         if ($LASTEXITCODE -eq 0 -and $refSha.Trim() -eq [string]$saved.mergeCommit) {
             return @{ Kind = 'merged'; Commit = [string]$saved.mergeCommit }
         }
-        Write-Host "branch-sync:checkpoint-discarded $branch (saved merge commit is missing); redoing this branch from scratch"
+        Write-Host "cascade-merge:checkpoint-discarded $branch (saved merge commit is missing); redoing this branch from scratch"
         Clear-NodeCheckpoint -Branch $branch -RepoDir $RepoDir
         return $null
     }
@@ -1303,7 +1151,7 @@ function Get-ResumableCheckpoint {
             Invoke-Git -ArgList @('rev-parse', '--verify', '--quiet', 'MERGE_HEAD') -Dir $wt -MustSucceed $false | Out-Null
             if ($LASTEXITCODE -eq 0) { return @{ Kind = 'conflict'; WtPath = $wt } }
         }
-        Write-Host "branch-sync:checkpoint-discarded $branch (the merge in conflict is gone); redoing this branch from scratch"
+        Write-Host "cascade-merge:checkpoint-discarded $branch (the merge in conflict is gone); redoing this branch from scratch"
         Clear-NodeCheckpoint -Branch $branch -RepoDir $RepoDir
         return $null
     }
@@ -1316,7 +1164,7 @@ function Initialize-RunState {
     if ($script:dryRun) {
         $script:runState = $null
         if (Test-Path -LiteralPath (Get-RunStatePath)) {
-            Write-Host 'branch-sync: note - an interrupted run exists and can be resumed (run again without -DryRun).'
+            Write-Host 'cascade-merge: note - an interrupted run exists and can be resumed (run again without -DryRun).'
         }
         return
     }
@@ -1326,7 +1174,7 @@ function Initialize-RunState {
     $doResume = $false
     if ($null -ne $loaded -and $loaded.status -ne 'complete' -and $loaded.mainBranch -eq $script:mainBranch) {
         if ($Fresh) {
-            Write-Host 'branch-sync: -Fresh given; discarding the interrupted run'
+            Write-Host 'cascade-merge: -Fresh given; discarding the interrupted run'
         }
         else {
             $resumeLines = New-Object System.Collections.Generic.List[string]
@@ -1349,26 +1197,24 @@ function Initialize-RunState {
             Write-Host ''
             foreach ($line in $resumeLines) { Write-Host "  $line" }
             Write-Host ''
+            $doResume = $true
             if ($Resume) {
-                $doResume = $true
-                Write-Host 'branch-sync: -Resume given; continuing where it stopped'
+                Write-Host 'cascade-merge: -Resume given; continuing where it stopped'
             }
             else {
-                Write-Host 'branch-sync: resume the interrupted run? (y = continue, n = start fresh)'
-                $ans = Read-SyncConfirm 'Resume the interrupted run? Enter y or n.' -NoEcho
-                $doResume = ($ans -match '^(y|yes)$')
+                Write-Host 'cascade-merge: continuing the interrupted run where it stopped (use -Fresh to start over)'
             }
         }
     }
     elseif ($Resume) {
-        Write-Host 'branch-sync: -Resume given but there is no interrupted run to resume; starting a fresh run'
+        Write-Host 'cascade-merge: -Resume given but there is no interrupted run to resume; starting a fresh run'
     }
     if ($doResume) {
         $script:runId = $loaded.runId
         $script:runState = $loaded
         $script:runState.status = 'running'
         $script:resuming = $true
-        Write-Host "branch-sync:resume=yes runId=$($script:runId)"
+        Write-Host "cascade-merge:resume=yes runId=$($script:runId)"
     }
     else {
         if ($null -ne $loaded) { $script:discardedNodes = $loaded.nodes }
@@ -1377,7 +1223,7 @@ function Initialize-RunState {
             version = 1; runId = $script:runId; status = 'running'; mainBranch = $script:mainBranch
             startedAt = Get-NowIso; lastActivity = Get-NowIso; pid = $PID; nodes = @{}
         }
-        Write-Host "branch-sync:resume=no (fresh run) runId=$($script:runId)"
+        Write-Host "cascade-merge:resume=no (fresh run) runId=$($script:runId)"
     }
     Save-RunState
 }
@@ -1394,8 +1240,8 @@ function Remove-StaleCheckpoints {
         }
         $script:discardedNodes = $null
     }
-    $mine = "refs/branch-sync/$($script:runId)/"
-    $refs = @(Invoke-Git -ArgList @('for-each-ref', '--format=%(refname)', 'refs/branch-sync/') -Dir $RepoDir -MustSucceed $false)
+    $mine = "refs/cascade-merge/$($script:runId)/"
+    $refs = @(Invoke-Git -ArgList @('for-each-ref', '--format=%(refname)', 'refs/cascade-merge/') -Dir $RepoDir -MustSucceed $false)
     foreach ($r in $refs) {
         $name = ([string]$r).Trim()
         if ($name -and -not $name.StartsWith($mine)) {
@@ -1409,7 +1255,7 @@ function Complete-RunState {
     param([string]$RepoDir)
     if ($script:dryRun -or $null -eq $script:runState) { return }
     if ($RepoDir -and $script:runId) {
-        $refs = @(Invoke-Git -ArgList @('for-each-ref', '--format=%(refname)', "refs/branch-sync/$($script:runId)/") -Dir $RepoDir -MustSucceed $false)
+        $refs = @(Invoke-Git -ArgList @('for-each-ref', '--format=%(refname)', "refs/cascade-merge/$($script:runId)/") -Dir $RepoDir -MustSucceed $false)
         foreach ($r in $refs) {
             $name = ([string]$r).Trim()
             if ($name) { Invoke-Git -ArgList @('update-ref', '-d', $name) -Dir $RepoDir -MustSucceed $false | Out-Null }
@@ -1419,7 +1265,7 @@ function Complete-RunState {
         $p = Get-RunStatePath
         if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
         # Summary snapshots were only needed while emails for this run were being sent.
-        $stateDir = Resolve-BranchSyncFilePath -Path 'state'
+        $stateDir = Resolve-CascadeMergeFilePath -Path 'state'
         if (Test-Path -LiteralPath $stateDir) {
             Get-ChildItem -LiteralPath $stateDir -Filter 'email-summary-*.md' -ErrorAction SilentlyContinue |
                 Remove-Item -Force -ErrorAction SilentlyContinue
@@ -1436,16 +1282,16 @@ function Restore-LocalWorkspace {
     }
     $dir = $script:localRepoRoot
     if (-not [string]::IsNullOrWhiteSpace($script:originalHead)) {
-        Write-Host "branch-sync:workspace=restore $($script:originalHead)"
+        Write-Host "cascade-merge:workspace=restore $($script:originalHead)"
         Invoke-Git -ArgList @('checkout', '--quiet', $script:originalHead) -Dir $dir -MustSucceed $false | Out-Null
     }
     if ($script:didStash) {
         if ([string]::IsNullOrWhiteSpace($script:autoStashRef)) {
-            Write-Host 'branch-sync: restore local changes (stash ref unknown; popping top of stash list)'
+            Write-Host 'cascade-merge: restore local changes (stash ref unknown; popping top of stash list)'
             Invoke-Git -ArgList @('stash', 'pop') -Dir $dir -MustSucceed $false | Out-Null
         }
         else {
-            Write-Host "branch-sync: restore local changes from $script:autoStashRef"
+            Write-Host "cascade-merge: restore local changes from $script:autoStashRef"
             $applyOut = Invoke-Git -ArgList @('stash', 'apply', $script:autoStashRef) -Dir $dir -MustSucceed $false
             if ($LASTEXITCODE -eq 0) {
                 # git stash drop rejects raw SHAs ("... is not a stash reference"), so map
@@ -1463,15 +1309,15 @@ function Restore-LocalWorkspace {
                     }
                 }
                 else {
-                    Write-Host 'branch-sync: auto-stash applied, but its SHA is not in the stash list; nothing to drop'
+                    Write-Host 'cascade-merge: auto-stash applied, but its SHA is not in the stash list; nothing to drop'
                 }
             }
             else {
                 # Leave the stash in place so nothing is lost; it is reported so it can be
                 # recovered by hand with: git stash apply <ref>
-                Write-Host 'branch-sync: could not restore stashed changes; they remain in the stash list'
+                Write-Host 'cascade-merge: could not restore stashed changes; they remain in the stash list'
                 Write-Host $applyOut
-                Write-Host ("branch-sync: recover with: git stash apply {0}" -f $script:autoStashRef)
+                Write-Host ("cascade-merge: recover with: git stash apply {0}" -f $script:autoStashRef)
             }
         }
         $script:didStash = $false
@@ -1502,19 +1348,19 @@ function Invoke-Jest29 {
         [string]$SourceDir,
         [string]$Branch
     )
-    # Test hook: BRANCH_SYNC_TEST_CMD points at a .cmd/.bat file that replaces jest (used by the
+    # Test hook: CASCADE_MERGE_TEST_CMD points at a .cmd/.bat file that replaces jest (used by the
     # automated resume tests so they run in seconds without node_modules).
-    if (-not [string]::IsNullOrWhiteSpace($env:BRANCH_SYNC_TEST_CMD)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:CASCADE_MERGE_TEST_CMD)) {
         $sec = $script:testTimeoutSec
-        Write-Host "branch-sync:test=start $Branch (test hook command, timeout ${sec}s)"
-        $r = Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments ('/c ""{0}""' -f $env:BRANCH_SYNC_TEST_CMD) -WorkingDirectory $SourceDir -TimeoutSec $sec
+        Write-Host "cascade-merge:test=start $Branch (test hook command, timeout ${sec}s)"
+        $r = Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments ('/c ""{0}""' -f $env:CASCADE_MERGE_TEST_CMD) -WorkingDirectory $SourceDir -TimeoutSec $sec
         if ($r.TimedOut) { $script:lastTestOutput = @("tests timed out after $sec s and were stopped (branch not pushed)") }
         return (-not $r.TimedOut -and $r.ExitCode -eq 0)
     }
     if ($script:useTestCommand) {
         $sec = $script:testTimeoutSec
-        Write-Host "branch-sync:test=start $Branch (configured command, timeout ${sec}s)"
-        Write-Host "branch-sync:test=command $($script:testCmd)"
+        Write-Host "cascade-merge:test=start $Branch (configured command, timeout ${sec}s)"
+        Write-Host "cascade-merge:test=command $($script:testCmd)"
         try { [Console]::Out.Flush() } catch { }
         $r = Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments ('/d /s /c "{0}"' -f $script:testCmd) -WorkingDirectory $SourceDir -TimeoutSec $sec
         if ($r.TimedOut) { $script:lastTestOutput = @("tests timed out after $sec s and were stopped (branch not pushed)") }
@@ -1530,14 +1376,14 @@ function Invoke-Jest29 {
         $helper = Join-Path $PSScriptRoot 'run-jest29.cjs'
     }
     if (-not (Test-Path -LiteralPath $helper)) {
-        Write-Host "::error::run-jest29.cjs missing next to branch-sync.ps1"
+        Write-Host "::error::run-jest29.cjs missing next to cascade-merge.ps1"
         return $false
     }
     $sourceDirFull = (Get-Item -LiteralPath $SourceDir).FullName
-    Write-Host "branch-sync:test=start $Branch"
-    Write-Host "branch-sync:test=cwd $sourceDirFull"
-    Write-Host "branch-sync:test=runner $helper"
-    Write-Host "branch-sync:test=node_modules $physicalNm"
+    Write-Host "cascade-merge:test=start $Branch"
+    Write-Host "cascade-merge:test=cwd $sourceDirFull"
+    Write-Host "cascade-merge:test=runner $helper"
+    Write-Host "cascade-merge:test=node_modules $physicalNm"
     try { [Console]::Out.Flush() } catch { }
     # Run jest under a timeout: a hung test run is killed (whole process tree) and the branch is
     # reported as failed instead of blocking every other branch forever.
@@ -1596,16 +1442,16 @@ function Start-ParallelJest {
     if (-not $helper -or -not (Test-Path -LiteralPath $helper)) {
         $helper = Join-Path $PSScriptRoot 'run-jest29.cjs'
     }
-    if (-not (Test-Path -LiteralPath $helper)) { throw "run-jest29.cjs missing next to branch-sync.ps1" }
+    if (-not (Test-Path -LiteralPath $helper)) { throw "run-jest29.cjs missing next to cascade-merge.ps1" }
     $safe = ($branch -replace '[^A-Za-z0-9._-]', '_')
-    $cache = Join-Path $env:TEMP ("branch-sync-jestcache-" + $safe)
+    $cache = Join-Path $env:TEMP ("cascade-merge-jestcache-" + $safe)
     New-Item -ItemType Directory -Force -Path $cache | Out-Null
-    $log = Join-Path $env:TEMP ("branch-sync-jest-" + $safe + ".log")
-    $err = Join-Path $env:TEMP ("branch-sync-jest-" + $safe + ".err")
+    $log = Join-Path $env:TEMP ("cascade-merge-jest-" + $safe + ".log")
+    $err = Join-Path $env:TEMP ("cascade-merge-jest-" + $safe + ".err")
     $workers = Get-ParallelJestWorkers
     $arg = '"{0}" "{1}" "--cacheDirectory={2}" "--maxWorkers={3}"' -f $helper, $sourceDir, $cache, $workers
-    Write-Host "branch-sync:test=start $branch (parallel, maxWorkers=$workers)"
-    Write-Host "branch-sync:test=cwd $sourceDir"
+    Write-Host "cascade-merge:test=start $branch (parallel, maxWorkers=$workers)"
+    Write-Host "cascade-merge:test=cwd $sourceDir"
     try { [Console]::Out.Flush() } catch { }
     $p = Start-Process -FilePath 'node' -ArgumentList $arg -WorkingDirectory $sourceDir -RedirectStandardOutput $log -RedirectStandardError $err -PassThru -WindowStyle Hidden -ErrorAction Stop
     [void]$p.Handle
@@ -1643,7 +1489,7 @@ function Complete-ParallelJest {
     }
     if (-not $prep.Reused) { Set-NodeState -Branch $branch -Fields @{ phase = 'tested'; testedSha = $prep.HeadSha } }
     Write-Log -Label 'tests-passed' -Object @{ branch = $branch }
-    Write-Host "branch-sync:tests-passed $branch (parallel)"
+    Write-Host "cascade-merge:tests-passed $branch (parallel)"
     if ($summary.Count -gt 0) { $summary | ForEach-Object { Write-Host $_ } }
     return $true
 }
@@ -1654,12 +1500,12 @@ function Start-WaveTests {
         $prep = $script:wavePending.Dequeue()
         $branch = [string]$prep.Node.Branch
         if ($prep.Reused) {
-            Write-Host "branch-sync:test=reused $branch (tests already passed on this exact commit before the interruption)"
+            Write-Host "cascade-merge:test=reused $branch (tests already passed on this exact commit before the interruption)"
             $script:wavePassed[$branch] = $prep
             continue
         }
         if ($prep.NeedsForeground) {
-            Write-Host "branch-sync:test=parallel-fallback $branch (no shared node_modules; running this one in the foreground)"
+            Write-Host "cascade-merge:test=parallel-fallback $branch (no shared node_modules; running this one in the foreground)"
             if (Test-Branch -WorkDir $prep.WorkDir -Branch $branch) {
                 Set-NodeState -Branch $branch -Fields @{ phase = 'tested'; testedSha = $prep.HeadSha }
                 $script:wavePassed[$branch] = $prep
@@ -1708,7 +1554,7 @@ function Invoke-FastMergedWave {
     $script:wavePassed = @{}
     $script:waveOk = $OkByBranch
     $ordered = New-Object System.Collections.Generic.List[object]
-    Write-Host ("branch-sync:test=parallel wave clean={0} conflict={1} at-a-time={2}" -f @($Clean).Count, @($Conflicted).Count, $script:testParallel)
+    Write-Host ("cascade-merge:test=parallel wave clean={0} conflict={1} at-a-time={2}" -f @($Clean).Count, @($Conflicted).Count, $script:testParallel)
 
     foreach ($item in @($Clean)) {
         try {
@@ -1809,9 +1655,9 @@ function Ensure-LocalReportExcluded {
     if (Test-Path -LiteralPath $excludeFile) { $existing = Get-Content -LiteralPath $excludeFile -Raw }
     $missing = @($names | Where-Object { $existing -notmatch [regex]::Escape($_) })
     if ($missing.Count -gt 0) {
-        $block = @('', '# branch-sync local reports (kept out of stash; .gitignore may be stashed)', ($missing -join "`n")) -join "`n"
+        $block = @('', '# cascade-merge local reports (kept out of stash; .gitignore may be stashed)', ($missing -join "`n")) -join "`n"
         Add-Content -LiteralPath $excludeFile -Value $block -Encoding utf8
-        Write-Host ("branch-sync:report-excluded ({0})" -f ($missing -join ', '))
+        Write-Host ("cascade-merge:report-excluded ({0})" -f ($missing -join ', '))
     }
 }
 
@@ -1830,7 +1676,7 @@ function Initialize-Workspace {
         }
         $script:originalHead = [string]$head
         Ensure-LocalReportExcluded -RepoDir $workDir
-        $stashOut = Invoke-Git -ArgList @('stash', 'push', '-u', '-m', 'branch-sync auto-stash') -Dir $workDir -MustSucceed $false
+        $stashOut = Invoke-Git -ArgList @('stash', 'push', '-u', '-m', 'cascade-merge auto-stash') -Dir $workDir -MustSucceed $false
         # Initialize-Workspace can run more than once (e.g. discovery then apply). Only ever
         # set didStash to $true, never back to $false, otherwise the second call sees a clean
         # tree and overwrites the flag, so Restore-LocalWorkspace never pops the first stash
@@ -1851,7 +1697,7 @@ function Initialize-Workspace {
         if ($stashedNow -or -not (Test-Path -LiteralPath (Get-RecoveryFilePath))) {
             Save-RecoveryState -RepoDir $workDir
         }
-        Write-Host "branch-sync:workspace=local $workDir (restore $($script:originalHead); stash=$($script:didStash))"
+        Write-Host "cascade-merge:workspace=local $workDir (restore $($script:originalHead); stash=$($script:didStash))"
         Invoke-GitFetch -Dir $workDir
         $null = Invoke-Git -ArgList @('worktree', 'prune') -Dir $workDir -MustSucceed $false
         $script:syncRepoDir = $workDir
@@ -1865,7 +1711,7 @@ function Initialize-Workspace {
             Remove-Item -LiteralPath $workDir -Recurse -Force
         }
         New-Item -ItemType Directory -Force -Path $workDir | Out-Null
-        Write-Host "branch-sync:workspace=creating ($workDir)"
+        Write-Host "cascade-merge:workspace=creating ($workDir)"
         $cloneOut = & git clone --no-tags --quiet "https://github.com/$($script:repoFullName).git" $workDir 2>&1
         if ($LASTEXITCODE -ne 0) {
             Write-Host "::error::clone failed: $($cloneOut -join ' | ')"
@@ -1873,7 +1719,7 @@ function Initialize-Workspace {
         }
     }
     else {
-        Write-Host "branch-sync:workspace=reusing ($workDir)"
+        Write-Host "cascade-merge:workspace=reusing ($workDir)"
     }
     Invoke-GitFetch -Dir $workDir
     $null = Invoke-Git -ArgList @('worktree', 'prune') -Dir $workDir -MustSucceed $false
@@ -2137,7 +1983,7 @@ function Test-Branch {
     $projectRoot = $WorkDir
     $localModules = Join-Path $WorkDir 'node_modules'
     $useWorktree = -not (Test-Path -LiteralPath $localModules)
-    if (-not [string]::IsNullOrWhiteSpace($env:BRANCH_SYNC_TEST_CMD)) { $useWorktree = $false }   # test hook: run in place
+    if (-not [string]::IsNullOrWhiteSpace($env:CASCADE_MERGE_TEST_CMD)) { $useWorktree = $false }   # test hook: run in place
     $buildDir = $WorkDir
     $linkedModules = $false
 
@@ -2156,7 +2002,7 @@ function Test-Branch {
             }
             $null = $work
             $projectRoot = $buildDir
-            Write-Host "branch-sync:test=deps $Branch"
+            Write-Host "cascade-merge:test=deps $Branch"
             $setupFailed = $false
             Push-Location -LiteralPath $buildDir
             try {
@@ -2183,10 +2029,10 @@ function Test-Branch {
                         $setupFailed = $true
                         return $false
                     }
-                    Write-Host "branch-sync:test=node-modules-installed"
+                    Write-Host "cascade-merge:test=node-modules-installed"
                 }
                 else {
-                    Write-Host "branch-sync:test=node-modules-cache-hit"
+                    Write-Host "cascade-merge:test=node-modules-cache-hit"
                 }
                 $nodeModulesLink = Join-Path $buildDir 'node_modules'
                 try {
@@ -2213,7 +2059,7 @@ function Test-Branch {
             }
         }
         else {
-            Write-Host "branch-sync:test=in-place $Branch"
+            Write-Host "cascade-merge:test=in-place $Branch"
         }
 
         $ok = Invoke-Jest29 -SourceDir $projectRoot -Branch $Branch
@@ -2248,7 +2094,7 @@ function Get-GitPathLines {
     foreach ($line in @($Output)) {
         $s = ([string]$line).Trim()
         if (-not $s) { continue }
-        if ($s -match '^(::|warning:|error:|fatal:|branch-sync:)') { continue }
+        if ($s -match '^(::|warning:|error:|fatal:|cascade-merge:)') { continue }
         $paths += $s
     }
     return $paths
@@ -2281,7 +2127,7 @@ function Get-ConflictLogPath {
     # One log per run, in a folder per day: conflict-logs/<YYYY-MM-DD>/conflicts-<HH-mm-ss>.log
     if ([string]::IsNullOrWhiteSpace($script:conflictLogPath)) {
         $now = Get-Date
-        $dir = Resolve-BranchSyncFilePath -Path (Join-Path 'conflict-logs' $now.ToString('yyyy-MM-dd'))
+        $dir = Resolve-CascadeMergeFilePath -Path (Join-Path 'conflict-logs' $now.ToString('yyyy-MM-dd'))
         $script:conflictLogPath = Join-Path $dir ('conflicts-' + $now.ToString('HH-mm-ss') + '.log')
     }
     return $script:conflictLogPath
@@ -2301,7 +2147,7 @@ function Write-ConflictLog {
         "Source: $Source (merged into $Branch)"
     ) + @($Lines) + @('')
     Add-Content -LiteralPath $path -Value ($entry -join [Environment]::NewLine) -Encoding utf8
-    Write-Host "branch-sync:conflict-log=$path"
+    Write-Host "cascade-merge:conflict-log=$path"
 }
 
 function Get-ConflictStatusCodes {
@@ -2515,14 +2361,14 @@ function Get-SmtpHostForDomain {
 
 function Resolve-EmailDynamicSettings {
     # Fills email settings that the person left empty. Nothing is hardcoded and nothing
-    # is invented: the sender comes from config, then BRANCH_SYNC_EMAIL_FROM, then the
-    # repo's git user.email; the host comes from config, then BRANCH_SYNC_SMTP_HOST,
+    # is invented: the sender comes from config, then CASCADE_MERGE_EMAIL_FROM, then the
+    # repo's git user.email; the host comes from config, then CASCADE_MERGE_SMTP_HOST,
     # then the sender domain's MX record; the domain comes from the sender address.
     # The password is never derived; it still comes from credentialPasswordEnv.
     if (-not $script:emailEnabled) { return }
 
     if ([string]::IsNullOrWhiteSpace($script:emailFrom)) {
-        $envFrom = [string]$env:BRANCH_SYNC_EMAIL_FROM
+        $envFrom = [string]$env:CASCADE_MERGE_EMAIL_FROM
         if (Test-EmailAddress $envFrom) {
             $script:emailFrom = $envFrom.Trim()
         }
@@ -2546,7 +2392,7 @@ function Resolve-EmailDynamicSettings {
         $script:emailDomain = $fromDomain
     }
     if ([string]::IsNullOrWhiteSpace($script:emailSmtpHost)) {
-        $envHost = [string]$env:BRANCH_SYNC_SMTP_HOST
+        $envHost = [string]$env:CASCADE_MERGE_SMTP_HOST
         if (-not [string]::IsNullOrWhiteSpace($envHost)) {
             $script:emailSmtpHost = $envHost.Trim()
         }
@@ -2557,7 +2403,7 @@ function Resolve-EmailDynamicSettings {
     }
 
     if ($script:emailFrom -or $script:emailSmtpHost) {
-        Write-Host ("branch-sync:email-auto from={0} host={1} domain={2}" -f `
+        Write-Host ("cascade-merge:email-auto from={0} host={1} domain={2}" -f `
             $(if ($script:emailFrom) { $script:emailFrom } else { '(none)' }), `
             $(if ($script:emailSmtpHost) { $script:emailSmtpHost } else { '(none)' }), `
             $(if ($script:emailDomain) { $script:emailDomain } else { '(none)' }))
@@ -2699,8 +2545,8 @@ function Send-OutlookMail {
     }
 }
 
-function Send-BranchSyncMail {
-    # Sends every branch-sync email. Prefers SMTP; when SMTP has no usable credentials
+function Send-CascadeMergeMail {
+    # Sends every cascade-merge email. Prefers SMTP; when SMTP has no usable credentials
     # (or no host/sender), falls back to the signed-in Outlook profile on this workstation.
     # A failed send throws; callers turn that into a warning so it never stops the sync.
     param(
@@ -2730,13 +2576,13 @@ function Send-BranchSyncMail {
 
     if (-not $useSmtp) {
         if (Test-OutlookAvailable) {
-            Write-Host 'branch-sync:email-delivery=outlook'
+            Write-Host 'cascade-merge:email-delivery=outlook'
             return (Send-OutlookMail -To $validTo -Subject $Subject -Body $Body -Attachments $Attachments -Cc $validCc)
         }
         throw 'No usable SMTP credentials and Outlook is not available on this machine.'
     }
 
-    Write-Host 'branch-sync:email-delivery=smtp'
+    Write-Host 'cascade-merge:email-delivery=smtp'
     $mail = $null
     $client = $null
     try {
@@ -2779,10 +2625,10 @@ function Test-EmailReady {
     }
     if ([string]::IsNullOrWhiteSpace($script:emailSmtpHost) -or [string]::IsNullOrWhiteSpace($script:emailFrom)) {
         if (Test-OutlookAvailable) {
-            Write-Host 'branch-sync:email-delivery=outlook'
+            Write-Host 'cascade-merge:email-delivery=outlook'
             return $true
         }
-        Write-Host "::warning::email.enabled is true but no sender/host could be resolved and Outlook is unavailable; set email.from/smtpHost, BRANCH_SYNC_EMAIL_FROM/BRANCH_SYNC_SMTP_HOST, or a real git user.email"
+        Write-Host "::warning::email.enabled is true but no sender/host could be resolved and Outlook is unavailable; set email.from/smtpHost, CASCADE_MERGE_EMAIL_FROM/CASCADE_MERGE_SMTP_HOST, or a real git user.email"
         Write-Log -Label 'email-skipped-config' -Object @{ kind = $Kind; branch = $Branch; source = $Source; reason = 'smtpHost/from missing and Outlook unavailable' }
         return $false
     }
@@ -2794,7 +2640,7 @@ function Get-SummarySnapshotPath {
     # even before the end-of-run report file exists (date-wise mode writes it at the end).
     param([string]$Suffix = '')
     try {
-        $dir = Resolve-BranchSyncFilePath -Path 'state'
+        $dir = Resolve-CascadeMergeFilePath -Path 'state'
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
         $safeSuffix = ''
         if (-not [string]::IsNullOrWhiteSpace($Suffix)) {
@@ -2802,7 +2648,7 @@ function Get-SummarySnapshotPath {
         }
         $runLabel = if (-not [string]::IsNullOrWhiteSpace([string]$script:runId)) { [string]$script:runId } else { (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss') }
         $path = Join-Path $dir ("email-summary-$runLabel$safeSuffix.md")
-        $title = if ($script:reportTitle) { [string]$script:reportTitle } else { 'Branch Sync Report' }
+        $title = if ($script:reportTitle) { [string]$script:reportTitle } else { 'Cascade Merge Report' }
         $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
         $text = @("## $title", '', "Run at: $stamp", '', (Get-SyncSummaryMarkdown), '') -join "`n"
         Set-Content -LiteralPath $path -Value $text -Encoding utf8
@@ -2866,7 +2712,7 @@ function Send-ConflictEmail {
     $lines = @(
         'Hello,',
         '',
-        "The branch-sync automation could not merge '$Source' into '$Branch'.",
+        "The cascade-merge automation could not merge '$Source' into '$Branch'.",
         'The branch was left unchanged and nothing was pushed.',
         ''
     )
@@ -2901,7 +2747,7 @@ function Send-ConflictEmail {
 
     $cc = @(Get-EmailCcRecipients)
     try {
-        $sent = Send-BranchSyncMail -To @($to) -Cc $cc -Subject $subject -Body $body -Attachments @($attachments)
+        $sent = Send-CascadeMergeMail -To @($to) -Cc $cc -Subject $subject -Body $body -Attachments @($attachments)
     }
     catch {
         Write-Host "::warning::conflict email failed for $Branch`: $($_.Exception.Message)"
@@ -2914,7 +2760,7 @@ function Send-ConflictEmail {
         return
     }
     $ccText = if (@($cc).Count -gt 0) { " (cc: $(@($cc) -join ', '))" } else { '' }
-    Write-Host "branch-sync:email=sent conflict $sentKey -> $to$ccText"
+    Write-Host "cascade-merge:email=sent conflict $sentKey -> $to$ccText"
     Write-Log -Label 'email-sent' -Object @{ kind = 'conflict'; branch = $Branch; source = $Source; to = $to; cc = $cc; attachments = @($attachments) }
     try { Set-NodeState -Branch $Branch -Fields @{ emailSentFor = $sentKey; emailSentTo = $to } }
     catch { Write-Host "::warning::could not record conflict email state for $Branch`: $($_.Exception.Message)" }
@@ -2969,7 +2815,7 @@ function Send-SummaryEmail {
     $ccRecipients = @(Get-EmailCcRecipients)
 
     if ($recipients.Count -eq 0 -and $ccRecipients.Count -eq 0) {
-        Write-Host '::warning::no recipient for the branch-sync summary email; set email.recipients, email.defaultRecipient or email.cc'
+        Write-Host '::warning::no recipient for the cascade-merge summary email; set email.recipients, email.defaultRecipient or email.cc'
         Write-Log -Label 'email-summary-no-recipient' -Object @{ runId = $script:runId }
         return
     }
@@ -2981,7 +2827,7 @@ function Send-SummaryEmail {
     $lines = @(
         'Hello,',
         '',
-        "The branch-sync run $statusText at $stamp.",
+        "The cascade-merge run $statusText at $stamp.",
         '',
         (Get-SyncSummaryMarkdown),
         ''
@@ -3004,7 +2850,7 @@ function Send-SummaryEmail {
     }
 
     try {
-        $sent = Send-BranchSyncMail -To @($recipients) -Cc $ccRecipients -Subject $subject -Body $body -Attachments @($attachments)
+        $sent = Send-CascadeMergeMail -To @($recipients) -Cc $ccRecipients -Subject $subject -Body $body -Attachments @($attachments)
     }
     catch {
         Write-Host "::warning::summary email failed: $($_.Exception.Message)"
@@ -3012,12 +2858,12 @@ function Send-SummaryEmail {
         return
     }
     if (-not $sent) {
-        Write-Host '::warning::no valid recipient for the branch-sync summary email'
+        Write-Host '::warning::no valid recipient for the cascade-merge summary email'
         Write-Log -Label 'email-summary-no-recipient' -Object @{ runId = $script:runId }
         return
     }
     $ccText = if (@($ccRecipients).Count -gt 0) { " (cc: $(@($ccRecipients) -join ', '))" } else { '' }
-    Write-Host "branch-sync:email=sent summary -> $(@($recipients) -join ', ')$ccText"
+    Write-Host "cascade-merge:email=sent summary -> $(@($recipients) -join ', ')$ccText"
     Write-Log -Label 'email-sent' -Object @{ kind = 'summary'; runId = $script:runId; to = @($recipients); cc = $ccRecipients; attachments = @($attachments) }
     try {
         if ($script:runState) {
@@ -3167,7 +3013,7 @@ function Show-ConflictFiles {
         [string]$WorkDir,
         [string[]]$Files
     )
-    Write-Host 'branch-sync: conflicted files:'
+    Write-Host 'cascade-merge: conflicted files:'
     foreach ($file in @($Files)) {
         Write-Host ("  {0}" -f $file)
         $full = Get-WorktreePath -WorkDir $WorkDir -File $file
@@ -3192,221 +3038,6 @@ function Show-ConflictFiles {
             }
         }
     }
-}
-
-function Show-ConflictedBranchInEditor {
-    param(
-        [string]$WorkDir,
-        [string]$Branch,
-        [string[]]$Files
-    )
-    $head = ((Invoke-Git -ArgList @('rev-parse', '--abbrev-ref', 'HEAD') -Dir $WorkDir -MustSucceed $false) | Select-Object -First 1)
-    $head = [string]$head
-    if ($head -and $head -ne $Branch -and $head -ne 'HEAD') {
-        Write-Host ("branch-sync: switching editor workspace to conflicted branch '{0}' (was '{1}')" -f $Branch, $head)
-        Invoke-Git -ArgList @('checkout', '--quiet', $Branch) -Dir $WorkDir -MustSucceed $false | Out-Null
-    }
-    else {
-        Write-Host ("branch-sync: editor workspace is on conflicted branch '{0}'" -f $Branch)
-    }
-
-    $fullPaths = @()
-    foreach ($file in @($Files)) {
-        $full = Get-WorktreePath -WorkDir $WorkDir -File $file
-        if (Test-Path -LiteralPath $full -PathType Leaf) {
-            $fullPaths += $full
-            Write-Host ("branch-sync: conflict-file={0}" -f $full)
-        }
-        else {
-            Write-Host ("branch-sync: conflict-file-missing={0}" -f $full)
-        }
-    }
-    if ($fullPaths.Count -eq 0) {
-        Write-Host 'branch-sync: no conflicted files to open in VS Code'
-        return
-    }
-
-    if (Open-FilesInVsCode -WorkDir $WorkDir -FullPaths $fullPaths) {
-        Write-Host ("branch-sync: opened {0} conflicted file(s) in a new VS Code window" -f $fullPaths.Count)
-        return
-    }
-
-    Write-Host 'branch-sync: VS Code CLI failed; opening files with the default app'
-    foreach ($path in $fullPaths) {
-        Start-Process -FilePath $path | Out-Null
-    }
-}
-
-function Open-ConflictFilesInEditor {
-    param(
-        [string]$WorkDir,
-        [string]$Branch = '',
-        [string[]]$Files
-    )
-    if ([string]::IsNullOrWhiteSpace($Branch)) {
-        $Branch = [string]((Invoke-Git -ArgList @('rev-parse', '--abbrev-ref', 'HEAD') -Dir $WorkDir -MustSucceed $false) | Select-Object -First 1)
-    }
-    Show-ConflictedBranchInEditor -WorkDir $WorkDir -Branch $Branch -Files $Files
-}
-
-function Show-ResolveChangesInEditor {
-    param(
-        [string]$WorkDir,
-        [string]$Branch,
-        [string]$Source,
-        [string[]]$Files
-    )
-    Write-Host ("branch-sync: showing auto-resolve changes for '{0}' from '{1}'" -f $Branch, $Source)
-    $safe = ($Branch -replace '[^A-Za-z0-9._-]', '_')
-    $diffPath = Join-Path $env:TEMP ("branch-sync-auto-resolve-$safe.diff")
-    $gitArgs = @('diff', '--find-renames', 'HEAD^', 'HEAD', '--')
-    foreach ($f in @($Files)) {
-        if (-not [string]::IsNullOrWhiteSpace($f)) { $gitArgs += $f }
-    }
-    $diff = Invoke-Git -ArgList $gitArgs -Dir $WorkDir -MustSucceed $false
-    if (-not $diff) {
-        $diff = Invoke-Git -ArgList @('diff', '--find-renames', 'HEAD^', 'HEAD') -Dir $WorkDir -MustSucceed $false
-    }
-    $header = @(
-        "Auto resolve: merge of '$Source' into '$Branch'.",
-        'This is the diff of what changed (before merge vs merge result).',
-        ''
-    ) -join "`n"
-    $body = if ($diff) { ($diff | ForEach-Object { "$_" }) -join "`n" } else { '(no textual diff)' }
-    Set-Content -LiteralPath $diffPath -Value ($header + $body) -Encoding utf8
-
-    $fullPaths = @($diffPath)
-    foreach ($file in @($Files)) {
-        $full = Get-WorktreePath -WorkDir $WorkDir -File $file
-        if (Test-Path -LiteralPath $full -PathType Leaf) {
-            $fullPaths += $full
-            Write-Host ("branch-sync: resolved-file={0}" -f $full)
-        }
-    }
-    if (Open-FilesInVsCode -WorkDir $WorkDir -FullPaths $fullPaths) {
-        Write-Host ("branch-sync: opened auto-resolve diff and {0} file(s) in VS Code" -f @($Files).Count)
-    }
-    else {
-        Write-Host 'branch-sync: VS Code not available; printing auto-resolve diff here'
-        Write-Host $body
-    }
-    $null = Read-SyncChoice -Title 'branch-sync' `
-        -Message "Auto resolve applied '$Source' into '$Branch'.`n`nVS Code is showing the changed files and a diff of before vs after. Look at the changes, then click Continue.`n`nThis does not wait for you to edit." `
-        -AcceptText 'Continue' `
-        -DeclineText 'Continue' `
-        -StayOnTop $false
-}
-
-function Test-ConflictMarkers {
-    param([string]$FullPath)
-    if (-not (Test-Path -LiteralPath $FullPath -PathType Leaf)) {
-        return $false
-    }
-    $read = Read-WorktreeText -FullPath $FullPath
-    if ($read.Binary) {
-        return $false
-    }
-    return [bool]($read.Text -match '(?m)^<<<<<<< ')
-}
-
-function Get-RemainingConflictFiles {
-    param(
-        [string]$WorkDir,
-        [string[]]$Files
-    )
-    $unmerged = @(Get-UnmergedPaths -WorkDir $WorkDir)
-    $marked = @()
-    foreach ($file in @($Files)) {
-        $full = Get-WorktreePath -WorkDir $WorkDir -File $file
-        if (Test-ConflictMarkers -FullPath $full) {
-            $marked += $file
-        }
-    }
-    return @($unmerged + $marked | Select-Object -Unique)
-}
-
-function Wait-ManualConflictResolve {
-    param(
-        [string]$WorkDir,
-        [string]$Source,
-        [string]$Branch,
-        [string[]]$Files
-    )
-    $still = @(Get-RemainingConflictFiles -WorkDir $WorkDir -Files $Files)
-    if ($still.Count -eq 0) {
-        $still = @($Files)
-    }
-    Open-ConflictFilesInEditor -WorkDir $WorkDir -Branch $Branch -Files $still
-    Start-Sleep -Milliseconds 1000
-    $shown = @($still | Select-Object -First 10)
-    $more = ''
-    if ($still.Count -gt $shown.Count) {
-        $more = " (+$($still.Count - $shown.Count) more)"
-    }
-    $list = if ($still.Count -gt 0) { ($shown -join ', ') + $more } else { 'none' }
-    $choice = Read-SyncChoice -Title 'branch-sync' `
-        -Message "Conflicted files for '$Branch' (from '$Source') are open in VS Code.`n`nSwitch to VS Code, resolve every conflict, and save.`n`nDone closes this box and the sync continues on its own as soon as every file is saved.`n`nStill conflicted: $list`n`nAbort this branch leaves it unchanged." `
-        -AcceptText 'Done' `
-        -DeclineText 'Abort this branch' `
-        -StayOnTop $false
-
-    if ($choice -ne 'y') {
-        return $false
-    }
-
-    # Done closes the box. No second Done: wait quietly for the files to be saved,
-    # then stage, commit, and let the caller continue to tests and the push prompt.
-    $waitSec = [Math]::Max([int]$script:mergeTimeoutSec, 1200)
-    if (-not [string]::IsNullOrWhiteSpace($env:BRANCH_SYNC_ANSWERS)) {
-        # scripted (test) runs never have a person editing files: fail fast instead of waiting
-        $waitSec = 60
-    }
-    $deadline = (Get-Date).AddSeconds($waitSec)
-    $pending = @()
-    while ($true) {
-        $pending = @()
-        foreach ($file in @($Files)) {
-            $full = Get-WorktreePath -WorkDir $WorkDir -File $file
-            if (Test-ConflictMarkers -FullPath $full) {
-                $pending += $file
-            }
-        }
-        if ($pending.Count -eq 0) {
-            break
-        }
-        if ((Get-Date) -ge $deadline) {
-            Write-Host ("branch-sync: manual resolve timed out after {0} s; branch left unchanged: {1}" -f $waitSec, ($pending -join ', '))
-            return $false
-        }
-        Start-Sleep -Seconds 2
-    }
-    if ($pending.Count -gt 0) {
-        return $false
-    }
-
-    $still = @($Files)
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
-        foreach ($file in @($Files)) {
-            Invoke-Git -ArgList @('add', '--', $file) -Dir $WorkDir -MustSucceed $false | Out-Null
-        }
-        $still = @(Get-RemainingConflictFiles -WorkDir $WorkDir -Files $Files)
-        if ($still.Count -eq 0) {
-            break
-        }
-        Start-Sleep -Seconds 1
-    }
-
-    if ($still.Count -eq 0) {
-        if (Complete-MergeCommit -WorkDir $WorkDir) {
-            Write-Host 'branch-sync: user resolved all conflicted files; merge commit created'
-            return $true
-        }
-        Write-Host 'branch-sync: merge commit failed after manual resolve'
-        return $false
-    }
-
-    Write-Host ("branch-sync: manual resolve finished but git still reports conflicts: {0}" -f ($still -join ', '))
-    return $false
 }
 
 function Get-GitStageBlob {
@@ -3464,7 +3095,7 @@ function Test-ResolveFileByGitMergeFile {
     if (-not $oursBlob -or -not $theirsBlob) {
         return $false
     }
-    $dir = Join-Path $env:TEMP ('branch-sync-mergefile-' + [guid]::NewGuid().ToString('N'))
+    $dir = Join-Path $env:TEMP ('cascade-merge-mergefile-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $oursPath = Join-Path $dir 'ours'
     $basePath = Join-Path $dir 'base'
@@ -3525,7 +3156,7 @@ function Resolve-UnmergedFiles {
             continue
         }
         if (Test-ResolveFileByGitMergeFile -WorkDir $WorkDir -File $file) {
-            Write-Host ("branch-sync: auto-resolve=git-merge-file {0}" -f $file)
+            Write-Host ("cascade-merge: auto-resolve=git-merge-file {0}" -f $file)
             $resolved += $file
             $methods[$file] = 'the two sides changed different lines; both changes were kept'
             continue
@@ -3618,7 +3249,7 @@ function Sync-GeneratedStyleTypes {
     $workSrc = Join-Path $WorkDir 'src'
     if (-not (Test-Path -LiteralPath $workSrc)) { return }
     $body = @(
-        '/* branch-sync generated stub (gitignored sass output is absent in worktrees) */'
+        '/* cascade-merge generated stub (gitignored sass output is absent in worktrees) */'
         'declare const styles: { readonly [key: string]: string };'
         'export default styles;'
         ''
@@ -3634,7 +3265,7 @@ function Sync-GeneratedStyleTypes {
         catch { }
     }
     if ($generated -gt 0) {
-        Write-Host ("branch-sync:test=style-stubs generated={0}" -f $generated)
+        Write-Host ("cascade-merge:test=style-stubs generated={0}" -f $generated)
     }
 }
 
@@ -3648,7 +3279,7 @@ function New-MergeWorktree {
     if ([string]::IsNullOrWhiteSpace($Ref)) { $Ref = "origin/$Branch" }
     $add = Invoke-Git -ArgList @('worktree', 'add', '--detach', $path, $Ref) -Dir $RepoDir -MustSucceed $false
     if ($LASTEXITCODE -ne 0) {
-        Write-Host ("branch-sync: worktree add failed for '{0}': {1}" -f $Branch, ($add -join ' | '))
+        Write-Host ("cascade-merge: worktree add failed for '{0}': {1}" -f $Branch, ($add -join ' | '))
         return $null
     }
     [void]$script:liveWorktrees.Add($path)
@@ -3719,12 +3350,12 @@ function Invoke-ParallelGitMerges {
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         $mp = [System.Diagnostics.Process]::Start($psi)
-        try { [void][BranchSyncJob]::Assign($WorkDir, $mp.Handle) } catch { }
+        try { [void][CascadeMergeJob]::Assign($WorkDir, $mp.Handle) } catch { }
         $outTask = $mp.StandardOutput.ReadToEndAsync()
         $errTask = $mp.StandardError.ReadToEndAsync()
         $mp.WaitForExit()
         $code = $mp.ExitCode
-        try { [BranchSyncJob]::Release($WorkDir) } catch { }
+        try { [CascadeMergeJob]::Release($WorkDir) } catch { }
         $files = New-Object System.Collections.Generic.List[string]
         if ($code -ne 0) {
             $raw = & git -C $WorkDir diff --name-only --diff-filter=U 2>&1
@@ -3733,7 +3364,7 @@ function Invoke-ParallelGitMerges {
                 if ($line -is [System.Management.Automation.ErrorRecord]) { $s = [string]$line.ToString() }
                 $s = $s.Trim()
                 if (-not $s) { continue }
-                if ($s -match '^(::|warning:|error:|fatal:|branch-sync:)') { continue }
+                if ($s -match '^(::|warning:|error:|fatal:|cascade-merge:)') { continue }
                 $files.Add($s)
             }
         }
@@ -3767,7 +3398,7 @@ function Invoke-ParallelGitMerges {
             else {
                 $anyTimedOut = $true
                 Write-Host "::error::merge for '$($h.Branch)' exceeded $($script:mergeTimeoutSec) s; stopping it"
-                try { [BranchSyncJob]::Release($h.WorkDir) } catch { }
+                try { [CascadeMergeJob]::Release($h.WorkDir) } catch { }
                 Stop-ProcessesUsingPath -Path $h.WorkDir
                 try { [void]$h.PowerShell.BeginStop($null, $null) } catch { }
                 $map[$h.Branch] = @{ ExitCode = 124; Unmerged = @(); TimedOut = $true }
@@ -3782,19 +3413,6 @@ function Invoke-ParallelGitMerges {
         else { $pool.Close(); $pool.Dispose() }
     }
     return $map
-}
-
-function Confirm-BranchPush {
-    param([string]$Source, [string]$Branch)
-    if (-not $script:promptBeforePush) { return $true }
-    $confirm = $null
-    while ($null -eq $confirm) {
-        $answer = Read-SyncConfirm ("Tests passed for '{1}' after merging '{0}' into it.`n`nPush '{1}' to the remote now?`n  Yes = push '{1}'`n  No = do not push; '{1}' stays as it is and the branches under it are skipped" -f $Source, $Branch)
-        if ($answer -match '^(y|yes)$') { $confirm = $true }
-        elseif ($answer -match '^(n|no|)$') { $confirm = $false }
-        else { Write-Host 'branch-sync: please answer y or n' }
-    }
-    return [bool]$confirm
 }
 
 function Set-BranchTestFailed {
@@ -3835,25 +3453,6 @@ function Publish-MergedBranch {
         }
         return $true
     }
-    Test-CrashPoint "before-approval:$branch"
-    # A push approval is only reused when resuming AND it was given for this exact commit.
-    $saved = Get-NodeState -Branch $branch
-    $approvalReused = ($script:promptBeforePush -and $script:resuming -and $script:reuseApproval -and $saved -and $headSha -and ([string]$saved.approvedSha -eq $headSha))
-    if ($approvalReused) {
-        Write-Host "branch-sync:approval=reused $branch (you already approved this exact commit before the interruption)"
-    }
-    else {
-        if (-not (Confirm-BranchPush -Source $source -Branch $branch)) {
-            [void]$script:state.testedNotPushed.Add("$source -> $branch")
-            Write-Log -Label 'push-declined' -Object @{ branch = $branch; source = $source }
-            Add-BranchResult -Branch $branch -Source $source -Action 'tested-not-pushed' -Reason 'tests passed - push declined at confirmation prompt'
-            Write-Host "branch-sync:push-declined $branch (left unchanged)"
-            Set-NodeState -Branch $branch -Fields @{ phase = 'push-declined' }
-            return $false
-        }
-        Set-NodeState -Branch $branch -Fields @{ phase = 'approved'; approvedSha = $headSha }
-    }
-    Test-CrashPoint "after-approval:$branch"
     Test-CrashPoint "before-push:$branch"
     if ($branch -eq $script:mainBranch) {
         throw "Layer-2 guard: refusing to push to configured main branch '$script:mainBranch'."
@@ -3898,15 +3497,9 @@ function Complete-MergedBranch {
     $source = $Node.Source
     if ($null -eq $PartialFiles) { $PartialFiles = @() }
     if ($script:dryRun) {
-        if (-not (Confirm-BranchPush -Source $source -Branch $branch)) {
-            Write-Log -Label 'push-declined' -Object @{ branch = $branch; source = $source }
-            Add-BranchResult -Branch $branch -Source $source -Action 'tested-not-pushed' -Reason 'dry run - push declined at confirmation prompt; nothing pushed'
-            Write-Host "branch-sync:push-declined $branch (dry-run; left unchanged)"
-            return $false
-        }
         [void]$script:state.dryMerge.Add("$source -> $branch")
         Write-Log -Label 'dry-merge-ok' -Object @{ branch = $branch; source = $source }
-        Add-BranchResult -Branch $branch -Source $source -Action 'dry-merge' -Reason 'dry run - merge succeeds; push prompt accepted; nothing pushed'
+        Add-BranchResult -Branch $branch -Source $source -Action 'dry-merge' -Reason 'dry run - merge succeeds; nothing pushed'
         return $true
     }
     Test-ThrowPoint -Branch $branch
@@ -3923,7 +3516,7 @@ function Complete-MergedBranch {
         # Tests that already passed on this exact commit (before an interruption) are not re-run.
         $testReused = ($script:resuming -and $saved -and $headSha -and ([string]$saved.testedSha -eq $headSha))
         if ($testReused) {
-            Write-Host "branch-sync:test=reused $branch (tests already passed on this exact commit before the interruption)"
+            Write-Host "cascade-merge:test=reused $branch (tests already passed on this exact commit before the interruption)"
         }
         if (-not $testReused -and -not (Test-Branch -WorkDir $WorkDir -Branch $branch)) {
             Set-BranchTestFailed -Node $Node -OutputLines $script:lastTestOutput
@@ -3947,8 +3540,8 @@ function Resolve-MergeConflictForNode {
             -PrMessage "could not merge '$source' into '$branch' (conflict). Branch left unchanged; please resolve the conflict on the branch."
         return $false
     }
-    Write-Host "branch-sync: merge conflict while merging '$source' into '$branch' ($($ConflictFiles.Count) file(s))"
-    Write-Host "branch-sync: attempting automatic conflict resolution for '$branch'"
+    Write-Host "cascade-merge: merge conflict while merging '$source' into '$branch' ($($ConflictFiles.Count) file(s))"
+    Write-Host "cascade-merge: attempting automatic conflict resolution for '$branch'"
     # Preserve a crash point so an interrupted merge can be resumed from its conflict worktree.
     Test-CrashPoint "conflict-prompted:$branch"
     $conflictCodes = Get-ConflictStatusCodes -WorkDir $WorkDir
@@ -3956,8 +3549,8 @@ function Resolve-MergeConflictForNode {
     $attempt = Resolve-UnmergedFiles -WorkDir $WorkDir -Files $ConflictFiles
     $resolvedFiles = @($cleanFiles) + @($attempt.resolved)
     $unresolvedFiles = @($attempt.unresolved)
-    Write-Host ("branch-sync: resolved {0} file(s); still conflicted {1}" -f $resolvedFiles.Count, $unresolvedFiles.Count)
-    if ([string]$env:BRANCH_SYNC_TEST_FORCE_UNRESOLVED -eq $branch) {
+    Write-Host ("cascade-merge: resolved {0} file(s); still conflicted {1}" -f $resolvedFiles.Count, $unresolvedFiles.Count)
+    if ([string]$env:CASCADE_MERGE_TEST_FORCE_UNRESOLVED -eq $branch) {
         $unresolvedFiles = @($ConflictFiles)
     }
     if ($unresolvedFiles.Count -eq 0) {
@@ -3969,7 +3562,7 @@ function Resolve-MergeConflictForNode {
                 -PrMessage "could not merge '$source' into '$branch' (conflict). Resolved files could not be committed. Branch left unchanged."
             return $false
         }
-        Write-Host "branch-sync: auto-resolve compared changes and created the merge commit"
+        Write-Host "cascade-merge: auto-resolve compared changes and created the merge commit"
         $resolvedLines = @('Result: resolved automatically - no change from either side was dropped.',
             'The branch still has to pass the test command before it is pushed.', 'Files:')
         foreach ($file in @($attempt.resolved)) {
@@ -4060,7 +3653,7 @@ function Invoke-SyncNodeWave {
             if ($cp -and $cp.Kind -eq 'merged') {
                 $wtR = New-MergeWorktree -RepoDir $RepoDir -Branch $branch -Ref $cp.Commit
                 if ($wtR) {
-                    Write-Host "branch-sync:resume=reuse-merge $branch (finished merge $($cp.Commit.Substring(0, 7)) is reused; merge and conflict resolution are not redone)"
+                    Write-Host "cascade-merge:resume=reuse-merge $branch (finished merge $($cp.Commit.Substring(0, 7)) is reused; merge and conflict resolution are not redone)"
                     $prepared += @{ Node = $node; WorkDir = $wtR; Resumed = $true; Conflict = $false; Files = @() }
                     continue
                 }
@@ -4071,12 +3664,12 @@ function Invoke-SyncNodeWave {
                 if (-not (@($script:liveWorktrees) -contains $wtC)) { [void]$script:liveWorktrees.Add($wtC) }
                 $stillUnmerged = @(Get-UnmergedPaths -WorkDir $wtC)
                 if ($stillUnmerged.Count -gt 0) {
-                    Write-Host "branch-sync:resume=reuse-conflict $branch ($($stillUnmerged.Count) file(s) still in conflict; the merge in progress is reused)"
+                    Write-Host "cascade-merge:resume=reuse-conflict $branch ($($stillUnmerged.Count) file(s) still in conflict; the merge in progress is reused)"
                     $prepared += @{ Node = $node; WorkDir = $wtC; Resumed = $true; Conflict = $true; Files = $stillUnmerged }
                     continue
                 }
                 if (Complete-MergeCommit -WorkDir $wtC) {
-                    Write-Host "branch-sync:resume=reuse-conflict $branch (all conflicts were already resolved; merge commit created)"
+                    Write-Host "cascade-merge:resume=reuse-conflict $branch (all conflicts were already resolved; merge commit created)"
                     $prepared += @{ Node = $node; WorkDir = $wtC; Resumed = $true; Conflict = $false; Files = @() }
                     continue
                 }
@@ -4085,7 +3678,7 @@ function Invoke-SyncNodeWave {
             # Fresh progress for this branch (nothing reusable).
             Set-NodeState -Branch $branch -Fields @{
                 source = $source; kind = [string]$node.Kind; phase = 'started'
-                baseSha = $baseSha; sourceSha = $srcSha0; mergeCommit = ''; testedSha = ''; approvedSha = ''; wtPath = ''
+                baseSha = $baseSha; sourceSha = $srcSha0; mergeCommit = ''; testedSha = ''; wtPath = ''
             }
 
             $wt = New-MergeWorktree -RepoDir $RepoDir -Branch $branch
@@ -4110,14 +3703,14 @@ function Invoke-SyncNodeWave {
     $toMerge = @($prepared | Where-Object { -not $_.Resumed })
     $mergeMap = @{}
     if ($toMerge.Count -gt 0) {
-        Write-Host ("branch-sync: merging {0} branch(es) in parallel (shared git objects, no extra clone)" -f $toMerge.Count)
+        Write-Host ("cascade-merge: merging {0} branch(es) in parallel (shared git objects, no extra clone)" -f $toMerge.Count)
         $mergeMap = Invoke-ParallelGitMerges -Items $toMerge
     }
     $clean = @()
     $conflicted = @()
     foreach ($item in $prepared) {
         if ($item.Resumed) {
-            # Saved progress: no merge to run. Continue straight to tests/approval/push, or to the
+            # Saved progress: no merge to run. Continue straight to tests/push, or to the
             # remaining conflict resolution.
             if ($item.Conflict) { $conflicted += @{ Node = $item.Node; WorkDir = $item.WorkDir; Files = @($item.Files) } }
             else { $clean += $item }
@@ -4144,9 +3737,9 @@ function Invoke-SyncNodeWave {
     # Several branches in one wave share the test time. Crash and resume-test hooks stay on the
     # one-by-one path so a killed run still stops at the same step.
     $useFastWave = -not $script:dryRun `
-        -and [string]::IsNullOrWhiteSpace([string]$env:BRANCH_SYNC_CRASH_AT) `
-        -and [string]::IsNullOrWhiteSpace([string]$env:BRANCH_SYNC_THROW_AT) `
-        -and [string]::IsNullOrWhiteSpace([string]$env:BRANCH_SYNC_TEST_CMD) `
+        -and [string]::IsNullOrWhiteSpace([string]$env:CASCADE_MERGE_CRASH_AT) `
+        -and [string]::IsNullOrWhiteSpace([string]$env:CASCADE_MERGE_THROW_AT) `
+        -and [string]::IsNullOrWhiteSpace([string]$env:CASCADE_MERGE_TEST_CMD) `
         -and ([int]$script:testParallel -gt 1) `
         -and (($clean.Count + $conflicted.Count) -ge 2)
     if ($useFastWave) {
@@ -4211,8 +3804,8 @@ try {
     # Only one run at a time: two runs would fight over the same repo, stash and worktrees.
     # A lock left by a killed run (its process is gone) is stale and is taken over here.
     if (-not (Enter-RunLock)) {
-        Write-Host "::error::another branch-sync run (pid $($script:lockOwnerPid)) is already active on this repo. Wait for it to finish, or stop it, then run again."
-        Write-Host 'branch-sync:fatal=already-running'
+        Write-Host "::error::another cascade-merge run (pid $($script:lockOwnerPid)) is already active on this repo. Wait for it to finish, or stop it, then run again."
+        Write-Host 'cascade-merge:fatal=already-running'
         exit 3
     }
 
@@ -4226,12 +3819,12 @@ try {
     # changes, do that first (no-op when there is nothing to recover).
     Restore-FromPreviousRun
     if ($RestoreOnly) {
-        Write-Host 'branch-sync:restore-only=done'
+        Write-Host 'cascade-merge:restore-only=done'
         exit 0
     }
 
     $jestSrc = Join-Path $PSScriptRoot 'run-jest29.cjs'
-    $script:jestHelper = Join-Path $env:TEMP 'branch-sync-run-jest29.cjs'
+    $script:jestHelper = Join-Path $env:TEMP 'cascade-merge-run-jest29.cjs'
     if (Test-Path -LiteralPath $jestSrc) {
         Copy-Item -LiteralPath $jestSrc -Destination $script:jestHelper -Force
     }
@@ -4303,12 +3896,10 @@ try {
                             $script:emailCc.Add($text)
                         }
                         if ($script:emailCc.Count -gt 0) {
-                            Write-Host ("branch-sync:email-cc={0}" -f (@($script:emailCc) -join ', '))
+                            Write-Host ("cascade-merge:email-cc={0}" -f (@($script:emailCc) -join ', '))
                         }
                     }
                 }
-                if ($cfg.PSObject.Properties['promptBeforePush']) { $script:promptBeforePush = [bool]$cfg.promptBeforePush }
-                if ($cfg.PSObject.Properties['promptBeforeRun']) { $script:promptBeforeRun = [bool]$cfg.promptBeforeRun }
                 if ($cfg.PSObject.Properties['pauseBetweenBranchesSeconds']) {
                     $pauseVal = [double]$cfg.pauseBetweenBranchesSeconds
                     if ($pauseVal -gt 0 -and $pauseVal -le 60) { $script:pauseBetweenBranchesSec = $pauseVal }
@@ -4341,10 +3932,9 @@ try {
                 if ($cfg.PSObject.Properties['testTimeoutMinutes'])  { if ([double]$cfg.testTimeoutMinutes -gt 0)  { $script:testTimeoutSec  = [int]([double]$cfg.testTimeoutMinutes * 60) } }
                 if ($cfg.PSObject.Properties['testParallel']) { $script:testParallel = [int]$cfg.testParallel }
                 if ($cfg.PSObject.Properties['mergeTimeoutMinutes']) { if ([double]$cfg.mergeTimeoutMinutes -gt 0) { $script:mergeTimeoutSec = [int]([double]$cfg.mergeTimeoutMinutes * 60) } }
-                if ($cfg.PSObject.Properties['reuseApprovalOnResume']) { $script:reuseApproval = [bool]$cfg.reuseApprovalOnResume }
             }
             catch {
-                Write-Host "::warning::config/branch-sync.json malformed; using defaults"
+                Write-Host "::warning::config/cascade-merge.json malformed; using defaults"
             }
         }
     }
@@ -4354,10 +3944,10 @@ try {
 
     # Test hooks: short timeouts so the "stuck test" / "stuck merge" cases finish in seconds.
     $envSec = 0
-    if ([int]::TryParse([string]$env:BRANCH_SYNC_TEST_TIMEOUT_SEC, [ref]$envSec) -and $envSec -gt 0) { $script:testTimeoutSec = $envSec }
+    if ([int]::TryParse([string]$env:CASCADE_MERGE_TEST_TIMEOUT_SEC, [ref]$envSec) -and $envSec -gt 0) { $script:testTimeoutSec = $envSec }
     $envSec = 0
-    if ([int]::TryParse([string]$env:BRANCH_SYNC_MERGE_TIMEOUT_SEC, [ref]$envSec) -and $envSec -gt 0) { $script:mergeTimeoutSec = $envSec }
-    Write-Host ("branch-sync:timeouts test={0}s merge={1}s" -f $script:testTimeoutSec, $script:mergeTimeoutSec)
+    if ([int]::TryParse([string]$env:CASCADE_MERGE_MERGE_TIMEOUT_SEC, [ref]$envSec) -and $envSec -gt 0) { $script:mergeTimeoutSec = $envSec }
+    Write-Host ("cascade-merge:timeouts test={0}s merge={1}s" -f $script:testTimeoutSec, $script:mergeTimeoutSec)
 
     # Load exclusion files
     $fileExcludeBranches = Read-ExclusionFile -FileName 'exclude-branches.txt'
@@ -4391,26 +3981,26 @@ try {
     }
     
     if ($exclude.Count -gt 0) {
-        Write-Host "branch-sync:exclude-branches=$($exclude -join ', ')"
+        Write-Host "cascade-merge:exclude-branches=$($exclude -join ', ')"
     }
     if ($script:excludePatterns.Count -gt 0) {
-        Write-Host "branch-sync:exclude-patterns=$($script:excludePatterns -join ', ')"
+        Write-Host "cascade-merge:exclude-patterns=$($script:excludePatterns -join ', ')"
     }
     if ($script:excludePRs.Count -gt 0) {
-        Write-Host "branch-sync:exclude-prs=$($script:excludePRs -join ', ')"
+        Write-Host "cascade-merge:exclude-prs=$($script:excludePRs -join ', ')"
     }
 
     if ([string]::IsNullOrWhiteSpace($script:mainBranch)) {
         $script:mainBranch = Resolve-DefaultBranch
         if (-not [string]::IsNullOrWhiteSpace($script:mainBranch)) {
-            Write-Host "branch-sync:mainBranch=auto-detected=$script:mainBranch"
+            Write-Host "cascade-merge:mainBranch=auto-detected=$script:mainBranch"
         }
     }
     if ([string]::IsNullOrWhiteSpace($script:mainBranch)) {
-        throw 'Could not determine "mainBranch". Set it in config/branch-sync.json or make origin/HEAD resolvable so it can be auto-detected.'
+        throw 'Could not determine "mainBranch". Set it in config/cascade-merge.json or make origin/HEAD resolvable so it can be auto-detected.'
     }
     if (-not $script:allowBranchRelation -and [string]::IsNullOrWhiteSpace($script:releasePrefix)) {
-        throw 'config/branch-sync.json: "releasePrefix" is required when allowBranchRelation=false (branch-name based discovery).'
+        throw 'config/cascade-merge.json: "releasePrefix" is required when allowBranchRelation=false (branch-name based discovery).'
     }
 
     try { $script:npmRoot = [System.IO.Path]::GetFullPath($script:npmRoot) } catch { }
@@ -4422,10 +4012,10 @@ try {
     try { $script:mergeWtRoot = [System.IO.Path]::GetFullPath($script:mergeWtRoot) } catch { }
 
     if ($paused) {
-        Write-Host "branch-sync:paused=true"
-        Write-Host "::notice::branch-sync is paused via config/branch-sync.json"
+        Write-Host "cascade-merge:paused=true"
+        Write-Host "::notice::cascade-merge is paused via config/cascade-merge.json"
         if ($script:stepSummary) {
-            Add-Content -LiteralPath $script:stepSummary -Value "## Branch sync`n`nPaused via config/branch-sync.json - nothing was changed." -Encoding utf8
+            Add-Content -LiteralPath $script:stepSummary -Value "## Cascade merge`n`nPaused via config/cascade-merge.json - nothing was changed." -Encoding utf8
         }
         $script:liveSummaryStatus = 'paused'
         Write-LiveSyncSummary
@@ -4436,19 +4026,12 @@ try {
         $script:dryRun = $true
     }
     if ($script:dryRun) {
-        Write-Host "branch-sync:mode=dry-run (terminal confirmations only; no tests, no pushes, no comments)"
+        Write-Host "cascade-merge:mode=dry-run (no tests, no pushes, no comments)"
     }
     if ($script:skipPush -and -not $script:dryRun) {
         $commentNote = if ($script:skipComments) { 'pushes and comments skipped' } else { 'push skipped, comments run' }
-        Write-Host "branch-sync:mode=no-push (tests run, $commentNote)"
+        Write-Host "cascade-merge:mode=no-push (tests run, $commentNote)"
     }
-    if ($script:promptBeforePush) {
-        Write-Host "branch-sync:mode=prompt-before-push (each push requires confirmation)"
-    }
-    if ($script:promptBeforeRun) {
-        Write-Host "branch-sync:mode=prompt-before-run (plan preview and confirmation required before any changes)"
-    }
-
     $script:liveSummaryStatus = 'in-progress'
     Write-LiveSyncSummary
 
@@ -4506,7 +4089,7 @@ try {
     function Update-SessionReport {
         param([string]$RunId, [string]$RunMarkdown)
 
-        # Append-only history: every run (success, failure, declined, crash)
+        # Append-only history: every run (success, failure, crash)
         # is recorded in one local file. Disabled when sessionReportFile is empty.
         if ([string]::IsNullOrWhiteSpace($script:sessionReportFile)) { return }
         $path = $script:sessionReportFile
@@ -4524,24 +4107,24 @@ try {
             $existing = Get-Content -LiteralPath $path -Raw
             if (-not [string]::IsNullOrWhiteSpace($existing)) {
                 Set-Content -LiteralPath $path -Value ($existing.TrimEnd() + "`n`n" + $block) -Encoding utf8
-                Write-Host "branch-sync:session-report=appended ($path)"
+                Write-Host "cascade-merge:session-report=appended ($path)"
                 return
             }
         }
         $header = @(
-            '# Branch Sync Session Report',
+            '# Cascade Merge Session Report',
             '',
-            'Append-only history: every branch-sync run is recorded here',
-            '(merged/pushed, conflicts, test failures, push failures, declined runs, crashes).',
+            'Append-only history: every cascade-merge run is recorded here',
+            '(merged/pushed, conflicts, test failures, push failures, crashes).',
             ''
         ) -join "`n"
         Set-Content -LiteralPath $path -Value ($header + "`n" + $block) -Encoding utf8
-        Write-Host "branch-sync:session-report=created ($path)"
+        Write-Host "cascade-merge:session-report=created ($path)"
     }
 
     function Update-StepReport {
         if (-not $script:reportEnabled) {
-            Write-Host "branch-sync:report=disabled"
+            Write-Host "cascade-merge:report=disabled"
             return
         }
 
@@ -4585,7 +4168,7 @@ try {
                 ) -join "`n"
                 Set-Content -LiteralPath $dateWisePath -Value $bodyText -Encoding utf8
                 $script:lastReportPath = $dateWisePath
-                Write-Host "branch-sync:report=date-wise ($dateWisePath)"
+                Write-Host "cascade-merge:report=date-wise ($dateWisePath)"
                 return
             }
             
@@ -4602,7 +4185,7 @@ try {
             $bodyText = @(
                 "## $script:reportTitle",
                 '',
-                'Latest runs for the branch-sync automation. Each run reports which branches were updated and which had conflicts or failures.',
+                'Latest runs for the cascade-merge automation. Each run reports which branches were updated and which had conflicts or failures.',
                 'Every run is recorded, including dry-runs and runs with nothing to sync.',
                 '',
                 '## Run history',
@@ -4612,11 +4195,11 @@ try {
             ) -join "`n"
             if ($bodyText.Length -gt 60000) {
                 $bodyText = $bodyText.Substring(0, 60000)
-                Write-Host "::warning::branch-sync report truncated to 60000 chars"
+                Write-Host "::warning::cascade-merge report truncated to 60000 chars"
             }
             Set-Content -LiteralPath $script:reportFile -Value $bodyText -Encoding utf8
             $script:lastReportPath = $script:reportFile
-            Write-Host "branch-sync:report=local-file ($script:reportFile)"
+            Write-Host "cascade-merge:report=local-file ($script:reportFile)"
             return
         }
 
@@ -4644,7 +4227,7 @@ try {
         $bodyText = @(
             "## $script:reportTitle",
             '',
-            'Latest runs for the branch-sync automation. Each run reports which branches were updated and which had conflicts or failures.'
+            'Latest runs for the cascade-merge automation. Each run reports which branches were updated and which had conflicts or failures.'
             'Every run is recorded, including dry-runs and runs with nothing to sync.',
             '',
             '## Run history',
@@ -4655,17 +4238,17 @@ try {
 
         if ($bodyText.Length -gt 60000) {
             $bodyText = $bodyText.Substring(0, 60000)
-            Write-Host "::warning::branch-sync report truncated to 60000 chars"
+            Write-Host "::warning::cascade-merge report truncated to 60000 chars"
         }
 
         if ($null -eq $issueNumber) {
-            Write-Host "branch-sync:report=creating-issue '$script:reportTitle'"
+            Write-Host "cascade-merge:report=creating-issue '$script:reportTitle'"
             $payload = @{ title = $script:reportTitle; body = $bodyText } | ConvertTo-Json -Depth 4
             Invoke-GithubApi -Method POST -Path "repos/$script:repoFullName/issues" -Body $payload | Out-Null
             return
         }
 
-        Write-Host "branch-sync:report=updating-issue #$issueNumber"
+        Write-Host "cascade-merge:report=updating-issue #$issueNumber"
         $payload = @{ body = $bodyText } | ConvertTo-Json -Depth 4
         Invoke-GithubApi -Method PATCH -Path "repos/$script:repoFullName/issues/$issueNumber" -Body $payload | Out-Null
     }
@@ -4674,7 +4257,7 @@ try {
         throw 'git is not available.'
     }
 
-    # Test hook: BRANCH_SYNC_OFFLINE=1 skips every GitHub call (repo lookup, token, PR and branch
+    # Test hook: CASCADE_MERGE_OFFLINE=1 skips every GitHub call (repo lookup, token, PR and branch
     # listing). It needs "targets" in the config, which supplies the plan instead.
     # Determine sync mode (pr-only, prefix-only, both). Defined here because the offline
     # branch-list fallback below needs it before the discovery section runs.
@@ -4685,27 +4268,27 @@ try {
     }
     # Keep helper functions consistent with the normalized mode used for discovery.
     $script:syncMode = $mode
-    Write-Host ("branch-sync:syncMode={0}; releasePrefix={1}; allowBranchRelation={2}" -f $mode, $script:releasePrefix, $script:allowBranchRelation)
+    Write-Host ("cascade-merge:syncMode={0}; releasePrefix={1}; allowBranchRelation={2}" -f $mode, $script:releasePrefix, $script:allowBranchRelation)
 
-    $offline = ([string]$env:BRANCH_SYNC_OFFLINE -match '^(1|true|yes)$')
+    $offline = ([string]$env:CASCADE_MERGE_OFFLINE -match '^(1|true|yes)$')
     if ($offline) {
         # Prefix/ancestry discovery needs no GitHub data, so it may run without targets.
         $offlineNeedsTargets = (@($script:targets).Count -eq 0) -and
             ($mode -notin @('prefix-only', 'both'))
-        if ($offlineNeedsTargets) { throw 'BRANCH_SYNC_OFFLINE needs "targets" in config/branch-sync.json (or syncMode prefix-only/both).' }
+        if ($offlineNeedsTargets) { throw 'CASCADE_MERGE_OFFLINE needs "targets" in config/cascade-merge.json (or syncMode prefix-only/both).' }
         $script:skipComments = $true
         $script:repoFullName = 'offline/offline'
-        Write-Host 'branch-sync:mode=offline-test (no GitHub calls; plan comes from config targets or prefix discovery)'
+        Write-Host 'cascade-merge:mode=offline-test (no GitHub calls; plan comes from config targets or prefix discovery)'
     }
     else {
         $script:repoFullName = Resolve-RepoFullName
         if ([string]::IsNullOrWhiteSpace($script:repoFullName)) {
             throw 'Could not determine the GitHub repository. Set GITHUB_REPOSITORY or run this script inside a clone whose origin remote is on github.com.'
         }
-        Write-Host "branch-sync:repo=$script:repoFullName"
+        Write-Host "cascade-merge:repo=$script:repoFullName"
 
         $script:token = Get-GitHubToken
-        Write-Host 'branch-sync:auth=git-credentials (Git Credential Manager)'
+        Write-Host 'cascade-merge:auth=git-credentials (Git Credential Manager)'
     }
 
     # --- discover PRs ----------------------------------------------------
@@ -4716,9 +4299,9 @@ try {
     }
     catch {
         Write-Host "::error::could not list open PRs: $($_.Exception.Message)"
-        Write-Host "branch-sync:fatal=pr-list-failed"
+        Write-Host "cascade-merge:fatal=pr-list-failed"
         if ($script:stepSummary) {
-            Add-Content -LiteralPath $script:stepSummary -Value "## Branch sync`n`n**Stopped before any branch change:** listing open PRs failed." -Encoding utf8
+            Add-Content -LiteralPath $script:stepSummary -Value "## Cascade merge`n`n**Stopped before any branch change:** listing open PRs failed." -Encoding utf8
         }
         $script:liveSummaryStatus = 'crashed'
         $script:liveSummaryNote = "listing open PRs failed: $($_.Exception.Message)"
@@ -4747,12 +4330,12 @@ try {
         @($allOpenPrHeads) + @($allOpenPrBases)
     ) | Where-Object { [string]$_ -ne $script:mainBranch } | Select-Object -Unique
 
-    Write-Host "branch-sync:open-pr-count=$($allOpenPrs.Count)"
+    Write-Host "cascade-merge:open-pr-count=$($allOpenPrs.Count)"
     if ($allOpenPrs.Count -gt 0) {
         $openPrDescriptions = @($allOpenPrs | ForEach-Object {
             "#$($_.Number) $($_.HeadRefName) -> $($_.BaseRefName)"
         })
-        Write-Host ("branch-sync:open-pr-branches=" + ($openPrDescriptions -join '; '))
+        Write-Host ("cascade-merge:open-pr-branches=" + ($openPrDescriptions -join '; '))
     }
 
     $prChildren    = @{}   # parent -> @{ Branch; Number }
@@ -4823,7 +4406,7 @@ try {
             (-not (Test-BranchExcluded -BranchName $_))
         })
         $script:discoveredPrefixBranches = $allPrefixMatches
-        Write-Host "branch-sync:prefix-discovery=$($allPrefixMatches.Count) branches match prefix '$($script:releasePrefix)'"
+        Write-Host "cascade-merge:prefix-discovery=$($allPrefixMatches.Count) branches match prefix '$($script:releasePrefix)'"
     }
 
     # Any branch participating in an open PR is reserved for PR handling (or left alone
@@ -4878,7 +4461,7 @@ try {
             $branchName = [string]$branch
             if (-not $blockedPrefixBranches.ContainsKey($branchName)) { continue }
             $reason = [string]$blockedPrefixBranches[$branchName]
-            Write-Host "branch-sync:prefix-only-skipped=$branchName; reason=$reason"
+            Write-Host "cascade-merge:prefix-only-skipped=$branchName; reason=$reason"
             Write-Log -Label 'prefix-only-skip-pr-tree' -Object @{ branch = $branchName; reason = $reason }
             [void]$script:state.skipped.Add($branchName)
             Add-BranchResult -Branch $branchName -Source 'prefix' -Action 'skip' -Reason $reason
@@ -4886,7 +4469,7 @@ try {
         $prefixBasedReleases = @($allPrefixMatches | Where-Object {
             -not $blockedPrefixBranches.ContainsKey([string]$_)
         })
-        Write-Host "branch-sync:prefix-only-eligible=$($prefixBasedReleases.Count) standalone branch(es)"
+        Write-Host "cascade-merge:prefix-only-eligible=$($prefixBasedReleases.Count) standalone branch(es)"
     }
     elseif ($mode -eq 'both') {
         # PR-related branches are handled by PR discovery. Do not re-add any branch
@@ -4894,7 +4477,7 @@ try {
         # is excluded or filtered from the current PR tree. This prevents bypassing PR logic.
         $prefixBasedReleases = @($allPrefixMatches | Where-Object { $_ -notin $allOpenPrLinkedBranches })
         $prLinkedPrefixCount = @($allPrefixMatches).Count - @($prefixBasedReleases).Count
-        Write-Host "branch-sync:prefix-without-pr=$($prefixBasedReleases.Count); prefix-linked-to-open-pr=$prLinkedPrefixCount"
+        Write-Host "cascade-merge:prefix-without-pr=$($prefixBasedReleases.Count); prefix-linked-to-open-pr=$prLinkedPrefixCount"
     }
 
     if ($mode -eq 'pr-only' -or $mode -eq 'both') {
@@ -4949,7 +4532,7 @@ try {
                 }
                 if (-not $reason) { $keptPrReleases += $candName; continue }
 
-                Write-Host "branch-sync:closed-pr-skipped=$candName; reason=$reason"
+                Write-Host "cascade-merge:closed-pr-skipped=$candName; reason=$reason"
                 Write-Log -Label 'closed-pr-skip' -Object @{ branch = $candName; reason = $reason }
                 [void]$script:state.skipped.Add($candName)
                 Add-BranchResult -Branch $candName -Source $script:mainBranch -Action 'skip' -Reason $reason
@@ -4958,7 +4541,7 @@ try {
                 while ($stack.Count -gt 0) {
                     $c = $stack.Pop()
                     $childReason = "parent branch '$candName' was skipped: $reason"
-                    Write-Host "branch-sync:closed-pr-skipped=$($c.Branch); reason=$childReason"
+                    Write-Host "cascade-merge:closed-pr-skipped=$($c.Branch); reason=$childReason"
                     [void]$script:state.skipped.Add([string]$c.Branch)
                     Add-BranchResult -Branch ([string]$c.Branch) -Source $candName -Action 'skip' -Reason $childReason
                     foreach ($g in @($c.Children)) { $stack.Push($g) }
@@ -4966,7 +4549,7 @@ try {
             }
             $prBasedReleases = @($keptPrReleases)
         }
-        Write-Host "branch-sync:pr-discovery=$($prBasedReleases.Count) PR-related parent candidate(s)"
+        Write-Host "cascade-merge:pr-discovery=$($prBasedReleases.Count) PR-related parent candidate(s)"
     }
 
     # Combine PR-related roots and standalone prefix roots, removing duplicates.
@@ -5006,7 +4589,7 @@ try {
         }
         $ancestryChildNames = @($ancestryChildNames | Select-Object -Unique)
         $releases = @($releases | Where-Object { $ancestryChildNames -notcontains [string]$_ })
-        Write-Host "branch-sync:ancestry-discovery=$($ancestryChildren.Count) parent(s) checked from git history"
+        Write-Host "cascade-merge:ancestry-discovery=$($ancestryChildren.Count) parent(s) checked from git history"
     }
 
     if (-not $script:allowBranchRelation) {
@@ -5031,7 +4614,7 @@ try {
         }
     }
 
-    Write-Host 'branch-sync:discovery=logging'
+    Write-Host 'cascade-merge:discovery=logging'
     Write-Log -Label 'discovery' -Object @{
         releases         = @($releases | ForEach-Object { "$_" })
         prChildren       = @($prChildren.Keys | ForEach-Object { "$_" })
@@ -5085,7 +4668,7 @@ try {
     if (@($script:targets).Count -gt 0 -and $mode -ne 'prefix-only') {
         $flatNames = @(@($script:targets) | Where-Object { $_ -is [string] })
         if ($flatNames.Count -gt 0) {
-            Write-Host "branch-sync:targets=flat-list (relationships inferred from git history; real PR discovery ignored)"
+            Write-Host "cascade-merge:targets=flat-list (relationships inferred from git history; real PR discovery ignored)"
             $workDir = Initialize-Workspace
             $inferred = @(Resolve-FlatTargetPlan -Names $flatNames -WorkDir $workDir)
             Write-Log -Label 'flat-inferred-plan' -Object @{
@@ -5099,7 +4682,7 @@ try {
             $plan = @($inferred)
         }
         else {
-            Write-Host "branch-sync:targets=using-config-targets (real PR discovery ignored)"
+            Write-Host "cascade-merge:targets=using-config-targets (real PR discovery ignored)"
             $plan = @()
             $targetMap = @{}
             foreach ($t in @($script:targets)) {
@@ -5138,7 +4721,7 @@ try {
     }
 
     if ($plan.Count -eq 0) {
-        Write-Host "branch-sync:no-in-progress-releases"
+        Write-Host "cascade-merge:no-in-progress-releases"
         $script:liveSummaryStatus = 'complete'
         $script:liveSummaryNote = "no in-progress $($script:releasePrefix)s; nothing to sync."
         $summaryMarkdown = Get-SyncSummaryMarkdown
@@ -5149,7 +4732,7 @@ try {
         catch {
             Write-Host "::warning::could not update tracked report: $($_.Exception.Message)"
         }
-        Write-Host "branch-sync:complete"
+        Write-Host "cascade-merge:complete"
         Restore-LocalWorkspace
         exit 0
     }
@@ -5192,70 +4775,37 @@ try {
 
     Initialize-RunState
 
-    # --- pre-run confirmation guardrail --------------------------------------
+    # --- show the plan (never waits for input) --------------------------------
 
-    if ($script:promptBeforeRun) {
-        Write-Step "Confirm plan before applying changes"
-        $planLines = New-Object System.Collections.Generic.List[string]
-        $planLines.Add('BRANCH SYNC PLAN')
+    Write-Step "Plan"
+    $planLines = New-Object System.Collections.Generic.List[string]
+    $planLines.Add('CASCADE MERGE PLAN')
+    $planLines.Add('')
+    $planLines.Add("Source: $($script:mainBranch) (latest code)")
+    $planLines.Add('')
+    $planLines.Add('Branches to update, in this order:')
+    $relNo = 0
+    foreach ($rel in $plan) {
+        $relNo++
         $planLines.Add('')
-        $planLines.Add("Source: $($script:mainBranch) (latest code)")
-        $planLines.Add('')
-        $planLines.Add('Branches to update, in this order:')
-        $relNo = 0
-        foreach ($rel in $plan) {
-            $relNo++
-            $planLines.Add('')
-            $planLines.Add(("{0}. {1}" -f $relNo, $rel.Release))
-            $planLines.Add(("     merge {0} into it, run tests, ask you before pushing" -f $script:mainBranch))
-            $children = @($rel.Children)
-            if ($children.Count -gt 0) {
-                $planLines.Add('     then sync each descendant from its direct parent, level by level:')
-                Add-PlanChildLines -Lines $planLines -Children $children
-            }
+        $planLines.Add(("{0}. {1}" -f $relNo, $rel.Release))
+        $planLines.Add(("     merge {0} into it, run tests, push if the tests pass" -f $script:mainBranch))
+        $children = @($rel.Children)
+        if ($children.Count -gt 0) {
+            $planLines.Add('     then sync each descendant from its direct parent, level by level:')
+            Add-PlanChildLines -Lines $planLines -Children $children
         }
-        $planLines.Add('')
-        $planLines.Add('What to expect:')
-        $planLines.Add('  - Your uncommitted changes are saved now and given back at the end.')
-        $planLines.Add('  - Nothing is pushed unless its tests pass AND you click Yes for that branch.')
-        $planLines.Add("  - $($script:mainBranch) itself is never changed.")
-        $planLines.Add('  - Each branch takes about as long as one test run.')
-
-        Write-Host ''
-        foreach ($line in $planLines) { Write-Host "  $line" }
-        Write-Host ''
-
-        $answer = $null
-        while ($null -eq $answer) {
-            Write-Host 'branch-sync: Start now? (y = start the sync, n = cancel; nothing is changed)'
-            $choice = Read-SyncConfirm 'Start the sync? Enter y or n.' -NoEcho
-            if ($choice -match '^(y|yes)$') { $answer = 'y' }
-            elseif ($choice -match '^(n|no|)$') { $answer = 'n' }
-            else { Write-Host 'branch-sync: please answer y or n' }
-        }
-        if ($answer -eq 'n') {
-            Write-Host 'branch-sync:declined-before-run (no branches changed)'
-            $script:liveSummaryStatus = 'declined'
-            $summaryMarkdown = Get-SyncSummaryMarkdown
-            Write-LiveSyncSummary
-            if ($script:stepSummary) {
-                Add-Content -LiteralPath $script:stepSummary -Value $summaryMarkdown -Encoding utf8
-            }
-            try {
-                Update-StepReport
-            }
-            catch {
-                Write-Host "::warning::could not update tracked report: $($_.Exception.Message)"
-            }
-            Write-Host 'branch-sync:complete'
-            Restore-LocalWorkspace
-            # Declined a fresh run: nothing happened, nothing to resume. Declined while resuming:
-            # keep the saved progress so the person can still resume later.
-            if (-not $script:resuming) { Complete-RunState }
-            exit 0
-        }
-        Write-Host 'branch-sync:confirmed - proceeding'
     }
+    $planLines.Add('')
+    $planLines.Add('What to expect:')
+    $planLines.Add('  - Your uncommitted changes are saved now and given back at the end.')
+    $planLines.Add('  - A branch is pushed only if its tests pass.')
+    $planLines.Add("  - $($script:mainBranch) itself is never changed.")
+    $planLines.Add('  - Each branch takes about as long as one test run.')
+
+    Write-Host ''
+    foreach ($line in $planLines) { Write-Host "  $line" }
+    Write-Host ''
 
     # --- workspace -----------------------------------------------------------
 
@@ -5357,7 +4907,7 @@ try {
     }
 
     Invoke-Git -ArgList @('worktree', 'prune') -Dir $workDir -MustSucceed $false
-    Write-Host "branch-sync:workspace=kept for next run ($workDir)"
+    Write-Host "cascade-merge:workspace=kept for next run ($workDir)"
 
     $hasFailures = @($script:state.conflicts).Count -gt 0 -or
         @($script:state.testFails).Count -gt 0 -or
@@ -5396,7 +4946,7 @@ try {
     Complete-RunState -RepoDir $workDir
 
     Write-Host ""
-    Write-Host '=== branch-sync summary ==='
+    Write-Host '=== cascade-merge summary ==='
     Write-Host '--- branch results (oldest PR first) ---'
     foreach ($r in $script:state.results) {
         $lbl = switch ($r.action) {
@@ -5468,7 +5018,7 @@ try {
     }
 
     if ($script:dryRun) {
-        Write-Host 'branch-sync:dry-run done, nothing was changed'
+        Write-Host 'cascade-merge:dry-run done, nothing was changed'
         Restore-LocalWorkspace
         exit 0
     }
@@ -5493,14 +5043,14 @@ try {
 
     if ($hasFailures) {
         if ($script:abortSync) {
-            Write-Host '::error::branch-sync aborted by user after a merge conflict'
+            Write-Host '::error::cascade-merge aborted by user after a merge conflict'
         }
         else {
-            Write-Host '::error::branch-sync finished with conflicts or failures; not promoting any failed branch'
+            Write-Host '::error::cascade-merge finished with conflicts or failures; not promoting any failed branch'
         }
     }
 
-    Write-Host "branch-sync:complete"
+    Write-Host "cascade-merge:complete"
     Restore-LocalWorkspace
     if ($hasFailures) {
         exit $script:FailedExit
@@ -5508,8 +5058,8 @@ try {
     exit 0
 }
 catch {
-    Write-Host "::error::branch-sync crashed: $($_.Exception.Message)"
-    Write-Host "branch-sync:fatal=1"
+    Write-Host "::error::cascade-merge crashed: $($_.Exception.Message)"
+    Write-Host "cascade-merge:fatal=1"
     $script:liveSummaryStatus = 'crashed'
     $script:liveSummaryNote = $_.Exception.Message
     $summaryMarkdown = Get-SyncSummaryMarkdown
@@ -5551,7 +5101,7 @@ finally {
         if ($script:lockHeld) {
             $recoveryPath = Get-RecoveryFilePath
             if ($recoveryPath -and (Test-Path -LiteralPath $recoveryPath)) {
-                Write-Host 'branch-sync: interrupted - restoring your workspace'
+                Write-Host 'cascade-merge: interrupted - restoring your workspace'
                 if ($script:liveSummaryStatus -eq 'in-progress') {
                     $script:liveSummaryStatus = 'crashed'
                     $script:liveSummaryNote = 'run was interrupted before it finished'
@@ -5559,7 +5109,7 @@ finally {
                 }
                 Restore-LocalWorkspace
                 if ($null -ne $script:runState) {
-                    Write-Host 'branch-sync: progress was saved; run again to resume where it stopped (use -Fresh to start over)'
+                    Write-Host 'cascade-merge: progress was saved; run again to resume where it stopped (use -Fresh to start over)'
                 }
             }
             Exit-RunLock

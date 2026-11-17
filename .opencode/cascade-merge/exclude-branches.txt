@@ -1,4 +1,4 @@
-# Branch exclusion list for branch-sync
+# Branch exclusion list for cascade-merge
 #
 # One branch per line. Blank lines and lines starting with '#' are ignored.
 #

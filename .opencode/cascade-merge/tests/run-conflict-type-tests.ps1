@@ -1,26 +1,26 @@
 <#
 .SYNOPSIS
-  Runs the branch-sync conflict resolver against each Git conflict type.
+  Runs the cascade-merge conflict resolver against each Git conflict type.
 
   For every scenario a throwaway repo is built with a common base, a change on
   'main' (the incoming source) and a change on 'Release-A' (the branch being
-  synced). 'main' is merged into 'Release-A' exactly the way branch-sync does it,
-  and then the real Resolve-MergeConflictForNode from branch-sync.ps1 is run.
+  synced). 'main' is merged into 'Release-A' exactly the way cascade-merge does it,
+  and then the real Resolve-MergeConflictForNode from cascade-merge.ps1 is run.
 
-  The report shows what Git flagged, what branch-sync did, and what ended up in
+  The report shows what Git flagged, what cascade-merge did, and what ended up in
   the merge commit (whose change survived, and whether conflict markers leaked).
 
   Usage:  powershell -NoProfile -ExecutionPolicy Bypass -File run-conflict-type-tests.ps1
 #>
 $ErrorActionPreference = 'Stop'
 
-$syncScript = Join-Path $PSScriptRoot '..\scripts\branch-sync.ps1'
+$syncScript = Join-Path $PSScriptRoot '..\scripts\cascade-merge.ps1'
 $needed = @(
     'Write-Log', 'Invoke-Git', 'Get-GitPathLines', 'Get-UnmergedPaths', 'Get-StagedMergePaths',
     'Undo-InProgressMerge', 'Read-WorktreeText', 'Convert-ConflictText', 'Write-WorktreeText',
     'Get-WorktreePath', 'Get-GitStageBlob', 'Test-ResolveFileByGitDiff', 'Export-GitStageFile',
     'Test-ResolveFileByGitMergeFile', 'Resolve-UnmergedFiles', 'Complete-MergeCommit',
-    'Resolve-MergeConflictForNode', 'Resolve-BranchSyncFilePath', 'Get-ConflictLogPath',
+    'Resolve-MergeConflictForNode', 'Resolve-CascadeMergeFilePath', 'Get-ConflictLogPath',
     'Write-ConflictLog', 'Get-ConflictStatusCodes', 'Get-ConflictKindText', 'Get-ConflictHunkLines',
     'Get-ConflictFileDetails', 'Register-MergeConflict'
 )
@@ -31,7 +31,7 @@ $defs = $ast.FindAll({
     }, $false)
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
 $missing = @($needed | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
-if ($missing.Count -gt 0) { throw "functions not found in branch-sync.ps1: $($missing -join ', ')" }
+if ($missing.Count -gt 0) { throw "functions not found in cascade-merge.ps1: $($missing -join ', ')" }
 
 # Side effects that are irrelevant here (crash hooks, PR comments, run summary).
 function Test-CrashPoint { param([string]$Name) }
@@ -82,8 +82,8 @@ function Rows {
     ((1..10 | ForEach-Object { if ($Edits.ContainsKey($_)) { "row $_ $($Edits[$_])" } else { "row $_" } }) -join "`n") + "`n"
 }
 
-# Expect: 'clean' = Git merges by itself, 'resolved' = branch-sync merges it keeping both sides,
-#         'left unchanged' = branch-sync refuses (a change would be lost) and logs it.
+# Expect: 'clean' = Git merges by itself, 'resolved' = cascade-merge merges it keeping both sides,
+#         'left unchanged' = cascade-merge refuses (a change would be lost) and logs it.
 $scenarios['1 same-line'] = @{
     Expect = 'left unchanged'
     Base   = { param($d) Put $d 'app.txt' "line1`nline2`nline3`n" }
@@ -157,7 +157,7 @@ $scenarios['8b file/directory (main directory, branch file)'] = @{
     Branch = { param($d) Put $d 'config' "BRANCH-EDIT config file`n" }
 }
 
-$root = Join-Path $env:TEMP ('branch-sync-conflict-types-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+$root = Join-Path $env:TEMP ('cascade-merge-conflict-types-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 $script:homeRoot = $root
 $summary = @()
@@ -197,7 +197,7 @@ foreach ($name in $scenarios.Keys) {
     }
     else {
         $script:lastConflictReason = $null
-        Write-Host '--- branch-sync resolver output ---'
+        Write-Host '--- cascade-merge resolver output ---'
         $ok = Resolve-MergeConflictForNode -Node @{ Branch = 'Release-A'; Source = 'main'; Number = 0 } `
             -WorkDir $d -RepoDir $d -ConflictFiles $conflictFiles -DeferPublish
         Write-Host '-----------------------------------'

@@ -1,18 +1,17 @@
 <#
 .SYNOPSIS
-  End-to-end tests for branch-sync: resume after a crash/kill, stuck tests/merges, run lock,
+  End-to-end tests for cascade-merge: resume after a crash/kill, stuck tests/merges, run lock,
   per-branch isolation, workspace recovery.
 
 .DESCRIPTION
   Every scenario builds a throw-away git world in %TEMP%:
       remote.git  (bare "origin", logs every push)
       repo        (the local clone the script runs in, with the real scripts copied into it)
-  and then runs the REAL branch-sync.ps1 against it as a separate process, with test hooks:
-      BRANCH_SYNC_OFFLINE=1        no GitHub calls (plan comes from config "targets")
-      BRANCH_SYNC_TEST_CMD=<file>  a fast fake test command instead of jest
-      BRANCH_SYNC_ANSWERS=y,y,...  scripted answers instead of dialogs
-      BRANCH_SYNC_CRASH_AT=<point> hard-kills the process (no cleanup code runs) at a named point
-      BRANCH_SYNC_THROW_AT=<branch> injects an unexpected error for one branch
+  and then runs the REAL cascade-merge.ps1 against it as a separate process, with test hooks:
+      CASCADE_MERGE_OFFLINE=1        no GitHub calls (plan comes from config "targets")
+      CASCADE_MERGE_TEST_CMD=<file>  a fast fake test command instead of jest
+      CASCADE_MERGE_CRASH_AT=<point> hard-kills the process (no cleanup code runs) at a named point
+      CASCADE_MERGE_THROW_AT=<branch> injects an unexpected error for one branch
   Nothing here touches GitHub or your real repository.
 
 .EXAMPLE
@@ -29,10 +28,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$BranchSyncRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$CascadeMergeRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $TestRoot = Join-Path $env:TEMP ('bs-tests-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
-$AllYes = ((1..60 | ForEach-Object { 'y' }) -join ',')
-
 $script:Fails = New-Object System.Collections.ArrayList
 $script:Checks = 0
 
@@ -88,12 +85,12 @@ function Stop-Tree {
 }
 
 function Get-SyncChildPids {
-    # process ids of the branch-sync.ps1 started by the supervisor of the test world whose folder name contains $Marker
+    # process ids of the cascade-merge.ps1 started by the supervisor of the test world whose folder name contains $Marker
     param([string]$Marker)
     $all = @(Get-CimInstance Win32_Process)
     $ids = @()
-    foreach ($w in @($all | Where-Object { $_.CommandLine -and $_.CommandLine -match 'branch-sync-supervised\.ps1' -and $_.CommandLine -match $Marker })) {
-        foreach ($c in @($all | Where-Object { $_.ParentProcessId -eq $w.ProcessId -and $_.CommandLine -match 'branch-sync\.ps1' -and $_.CommandLine -notmatch 'supervised' })) {
+    foreach ($w in @($all | Where-Object { $_.CommandLine -and $_.CommandLine -match 'cascade-merge-supervised\.ps1' -and $_.CommandLine -match $Marker })) {
+        foreach ($c in @($all | Where-Object { $_.ParentProcessId -eq $w.ProcessId -and $_.CommandLine -match 'cascade-merge\.ps1' -and $_.CommandLine -notmatch 'supervised' })) {
             $ids += [int]$c.ProcessId
         }
     }
@@ -135,27 +132,25 @@ function New-TestEnv {
     $r = $e.Repo
     Invoke-G $r @('symbolic-ref', 'HEAD', 'refs/heads/main') | Out-Null
     Invoke-G $r @('config', 'user.email', 'tests@example.com') | Out-Null
-    Invoke-G $r @('config', 'user.name', 'branch-sync tests') | Out-Null
+    Invoke-G $r @('config', 'user.name', 'cascade-merge tests') | Out-Null
     Invoke-G $r @('config', 'core.autocrlf', 'false') | Out-Null
 
     # real script + config copied into the throw-away repo (committed, like a real checkout)
-    $dest = Join-Path $r '.opencode\branch-sync'
+    $dest = Join-Path $r '.opencode\cascade-merge'
     $tsxConflictPath = 'src/components/BranchConflict.tsx'
     if ($TsxConflictTree) {
         Write-File (Join-Path $r $tsxConflictPath) "export const branchConflict = 'base';`n"
     }
     New-Item -ItemType Directory -Force -Path (Join-Path $dest 'scripts'), (Join-Path $dest 'config') | Out-Null
-    Copy-Item -Path (Join-Path $BranchSyncRoot 'scripts\*') -Destination (Join-Path $dest 'scripts') -Force
+    Copy-Item -Path (Join-Path $CascadeMergeRoot 'scripts\*') -Destination (Join-Path $dest 'scripts') -Force
     if (-not $TargetsJson) {
         $TargetsJson = '[ { "release": "Release_A", "children": ["A1", "A2"] }, { "release": "Release_B", "children": ["B1"] }'
         if ($WithConflict) { $TargetsJson += ', { "release": "Release_C", "children": [] }' }
         $TargetsJson += ' ]'
     }
-    Write-File (Join-Path $dest 'config\branch-sync.json') @"
+    Write-File (Join-Path $dest 'config\cascade-merge.json') @"
 {
   "paused": false,
-    "promptBeforeRun": true,
-    "promptBeforePush": true,
   "skipPush": false,
   "skipComments": true,
     "mainBranch": "main",
@@ -170,8 +165,8 @@ function New-TestEnv {
     Write-File (Join-Path $r 'shared.txt') "line1`nline2`nline3`n"
     if ($AgentUncommitted) {
         # keep the agent files out of main and every release branch (they only exist on 'work')
-        Write-File (Join-Path $r '.opencode\.gitignore') "branch-sync/state/`nbranch-sync/*.md`n"
-        Write-File (Join-Path $r '.git\info\exclude') ".opencode/branch-sync/scripts/`n.opencode/branch-sync/config/`n"
+        Write-File (Join-Path $r '.opencode\.gitignore') "cascade-merge/state/`ncascade-merge/*.md`n"
+        Write-File (Join-Path $r '.git\info\exclude') ".opencode/cascade-merge/scripts/`n.opencode/cascade-merge/config/`n"
     }
     Invoke-G $r @('add', '-A') | Out-Null
     Invoke-G $r @('commit', '-q', '-m', 'initial') | Out-Null
@@ -204,7 +199,7 @@ function New-TestEnv {
     New-Br 'Release_B' 'main' $releaseBFiles
     New-Br 'B1' 'Release_B' $b1Files
     # Release_C edits the line next to main's edit: Git reports a conflict, but no line was changed
-    # on both sides, so branch-sync can merge it without losing either change.
+    # on both sides, so cascade-merge can merge it without losing either change.
     New-Br 'Release_C' 'main' @{ 'release-c.txt' = "release c`n"; 'shared.txt' = "line1`nline2`nline3-C`n" }
 
     # "an approved PR was merged into main": main moves on (touches shared.txt -> Release_C conflicts)
@@ -260,9 +255,8 @@ function Invoke-Sync {
     $outFile = Join-Path $TestEnv.Root ("run{0}.out.txt" -f $n)
     $errFile = Join-Path $TestEnv.Root ("run{0}.err.txt" -f $n)
     $vars = @{
-        BRANCH_SYNC_OFFLINE = '1'
-        BRANCH_SYNC_TEST_CMD = $TestEnv.TestCmd
-        BRANCH_SYNC_ANSWERS = $AllYes
+        CASCADE_MERGE_OFFLINE = '1'
+        CASCADE_MERGE_TEST_CMD = $TestEnv.TestCmd
         BS_TEST_COUNTER = $TestEnv.Counter
         BS_HANG_SECS = $TestEnv.HangSecs
         BS_MERGE_HANG_SECS = $TestEnv.HangSecs
@@ -274,8 +268,8 @@ function Invoke-Sync {
         [Environment]::SetEnvironmentVariable($k, $(if ($null -eq $vars[$k]) { $null } else { [string]$vars[$k] }), 'Process')
     }
     try {
-        $scriptName = if ($Supervised) { 'branch-sync-supervised.ps1' } else { 'branch-sync.ps1' }
-        $script = Join-Path $TestEnv.Repo ".opencode\branch-sync\scripts\$scriptName"
+        $scriptName = if ($Supervised) { 'cascade-merge-supervised.ps1' } else { 'cascade-merge.ps1' }
+        $script = Join-Path $TestEnv.Repo ".opencode\cascade-merge\scripts\$scriptName"
         $argList = @('-NoProfile', '-STA', '-File', ('"{0}"' -f $script)) + $ScriptArgs
         $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WorkingDirectory $TestEnv.Repo `
             -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
@@ -343,7 +337,7 @@ function Get-TotalPushes {
 }
 function Get-StashCount { param($E) return @(Invoke-G $E.Repo @('stash', 'list') -AllowFail | Where-Object { $_ -match '\S' }).Count }
 function Get-CurrentBranch { param($E) return (Get-First (Invoke-G $E.Repo @('rev-parse', '--abbrev-ref', 'HEAD'))) }
-function Get-StateDir { param($E) return (Join-Path $E.Repo '.opencode\branch-sync\state') }
+function Get-StateDir { param($E) return (Join-Path $E.Repo '.opencode\cascade-merge\state') }
 function Get-TestedCount {
     param($E, [string]$Sha)
     if (-not (Test-Path -LiteralPath $E.Counter)) { return 0 }
@@ -357,7 +351,7 @@ function Assert-Clean {
     Assert-That (-not (Test-Path (Join-Path $sd 'run.lock'))) "run lock released $Label"
     Assert-That (-not (Test-Path (Join-Path $sd 'run-state.json'))) "no saved run state left $Label"
     Assert-That (-not (Test-Path (Join-Path $sd 'recovery.json'))) "no workspace recovery marker left $Label"
-    $refs = @(Invoke-G $E.Repo @('for-each-ref', 'refs/branch-sync/') -AllowFail | Where-Object { $_ -match '\S' })
+    $refs = @(Invoke-G $E.Repo @('for-each-ref', 'refs/cascade-merge/') -AllowFail | Where-Object { $_ -match '\S' })
     Assert-That ($refs.Count -eq 0) "no checkpoint refs left $Label"
     Assert-That (-not (Test-Path (Join-Path $E.Repo '.git\MERGE_HEAD'))) "no merge left in progress in your repo $Label"
     Assert-That ((Get-StashCount $E) -eq 0) "no auto-stash left $Label"
@@ -435,11 +429,9 @@ $Scenarios['prefix-branch-without-pr-is-synced'] = {
 
     # The config must be written last (branch checkouts revert the working tree) and committed,
     # because Initialize-Workspace stashes and checks out main before discovery reads it.
-    Write-File (Join-Path $r '.opencode\branch-sync\config\branch-sync.json') @"
+    Write-File (Join-Path $r '.opencode\cascade-merge\config\cascade-merge.json') @"
 {
   "paused": false,
-  "promptBeforeRun": false,
-  "promptBeforePush": false,
   "skipPush": false,
   "skipComments": true,
   "mainBranch": "main",
@@ -482,11 +474,9 @@ $Scenarios['prefix-branch-without-pr-ignored-in-pr-only-mode'] = {
     Invoke-G $r @('checkout', '-q', 'work') | Out-Null
     $before = (Get-First (Invoke-G $e.Remote @('rev-parse', 'refs/heads/Release-NoPR')))
 
-    Write-File (Join-Path $r '.opencode\branch-sync\config\branch-sync.json') @"
+    Write-File (Join-Path $r '.opencode\cascade-merge\config\cascade-merge.json') @"
 {
   "paused": false,
-  "promptBeforeRun": false,
-  "promptBeforePush": false,
   "skipPush": false,
   "skipComments": true,
   "mainBranch": "main",
@@ -505,7 +495,7 @@ $Scenarios['prefix-branch-without-pr-ignored-in-pr-only-mode'] = {
     # In offline test mode pr-only with no targets has no plan at all, so the guard stops the
     # run before anything is touched. That is the correct outcome: no PR means no sync.
     $run = Invoke-Sync $e
-    Assert-That ($run.Output -match 'BRANCH_SYNC_OFFLINE needs') 'pr-only + no targets stops before doing anything'
+    Assert-That ($run.Output -match 'CASCADE_MERGE_OFFLINE needs') 'pr-only + no targets stops before doing anything'
     Assert-That ((Get-Tip $e 'Release-NoPR') -eq $before) 'pr-only mode left the PR-less Release-* branch untouched'
     # Only the test's own initial '-u' push should be in the log; the sync must add none.
     Assert-That ((Get-PushCount $e 'Release-NoPR') -le 1) 'pr-only mode added no sync push for it'
@@ -517,9 +507,9 @@ $Scenarios['exclude-file-wildcard-skips-branch'] = {
     # An exact name and a wildcard pattern in exclude-branches.txt must both be skipped,
     # while the rest of the tree still syncs.
     $e = New-TestEnv 'exclude-file'
-    $exclFile = Join-Path $e.Repo '.opencode\branch-sync\exclude-branches.txt'
+    $exclFile = Join-Path $e.Repo '.opencode\cascade-merge\exclude-branches.txt'
     Write-File $exclFile "# my exclusions`nRelease_A`nB*`n"
-    Invoke-G $e.Repo @('add', '.opencode/branch-sync/exclude-branches.txt') | Out-Null
+    Invoke-G $e.Repo @('add', '.opencode/cascade-merge/exclude-branches.txt') | Out-Null
     Invoke-G $e.Repo @('commit', '-q', '-m', 'exclusions') | Out-Null
     Invoke-G $e.Repo @('push', '-q', 'origin', 'work') -AllowFail | Out-Null
     $run = Invoke-Sync $e
@@ -537,9 +527,9 @@ $Scenarios['exclude-config-prs-skips-branch'] = {
     # This runs offline, so the PR list is empty: the check is that the PR numbers load and
     # are reported, and that a normal targets run still respects exclude-branches.txt.
     $e = New-TestEnv 'exclude-pr-file'
-    $prFile = Join-Path $e.Repo '.opencode\branch-sync\exclude-prs.txt'
+    $prFile = Join-Path $e.Repo '.opencode\cascade-merge\exclude-prs.txt'
     Write-File $prFile "# skip these`n123`nnot-a-number`n456`n"
-    Invoke-G $e.Repo @('add', '.opencode/branch-sync/exclude-prs.txt') | Out-Null
+    Invoke-G $e.Repo @('add', '.opencode/cascade-merge/exclude-prs.txt') | Out-Null
     Invoke-G $e.Repo @('commit', '-q', '-m', 'pr exclusions') | Out-Null
     Invoke-G $e.Repo @('push', '-q', 'origin', 'work') -AllowFail | Out-Null
     $run = Invoke-Sync $e
@@ -552,18 +542,16 @@ $Scenarios['exclude-config-prs-skips-branch'] = {
 $Scenarios['date-wise-report-folders'] = {
     # reportDateWise=true writes reports/<YYYY-MM-DD>/<name>-<HH-MM-SS>.md for the run.
     $e = New-TestEnv 'date-wise'
-    Write-File (Join-Path $e.Repo '.opencode\branch-sync\config\branch-sync.json') @"
+    Write-File (Join-Path $e.Repo '.opencode\cascade-merge\config\cascade-merge.json') @"
 {
   "paused": false,
-  "promptBeforeRun": false,
-  "promptBeforePush": false,
   "skipPush": false,
   "skipComments": true,
   "mainBranch": "main",
   "allowBranchRelation": true,
   "targets": [ { "release": "Release_A", "children": ["A1"] } ],
   "reportEnabled": true,
-  "reportFile": "branch-sync-report.md",
+  "reportFile": "cascade-merge-report.md",
   "reportDateWise": true,
   "sessionReportFile": "",
   "dryRun": false
@@ -572,11 +560,11 @@ $Scenarios['date-wise-report-folders'] = {
     $run = Invoke-Sync $e
     Assert-That ($run.ExitCode -eq 0) "script exited 0 (got $($run.ExitCode))"
     $today = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
-    $reportDir = Join-Path $e.Repo ".opencode\branch-sync\reports\$today"
+    $reportDir = Join-Path $e.Repo ".opencode\cascade-merge\reports\$today"
     Assert-That (Test-Path -LiteralPath $reportDir) 'date folder was created'
-    $files = @(Get-ChildItem -LiteralPath $reportDir -Filter 'branch-sync-report-*.md' -ErrorAction SilentlyContinue)
+    $files = @(Get-ChildItem -LiteralPath $reportDir -Filter 'cascade-merge-report-*.md' -ErrorAction SilentlyContinue)
     Assert-That ($files.Count -ge 1) 'a timestamped report file was written inside the date folder'
-    Assert-That ($files[0].Name -match '^branch-sync-report-\d{2}-\d{2}-\d{2}\.md$') 'report file name carries the time stamp'
+    Assert-That ($files[0].Name -match '^cascade-merge-report-\d{2}-\d{2}-\d{2}\.md$') 'report file name carries the time stamp'
     Assert-Clean $e
 }
 
@@ -601,7 +589,7 @@ $Scenarios['tsx-conflicts-two-parents-three-children'] = {
         Assert-That ((Get-Tip $e $branch) -eq $e.Tips[$branch]) "$branch left unchanged"
         Assert-That ((Get-PushCount $e $branch) -eq 0) "$branch was not pushed"
     }
-    $logs = @(Get-ChildItem -LiteralPath (Join-Path $e.Repo '.opencode\branch-sync\conflict-logs') -Recurse -File -Filter 'conflicts-*.log' -ErrorAction SilentlyContinue)
+    $logs = @(Get-ChildItem -LiteralPath (Join-Path $e.Repo '.opencode\cascade-merge\conflict-logs') -Recurse -File -Filter 'conflicts-*.log' -ErrorAction SilentlyContinue)
     Assert-That ($logs.Count -ge 1) 'a date-wise conflict log was written'
     $log = ($logs | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n"
     Assert-That ($log.Contains('CONFLICT NOT RESOLVED') -and $log.Contains('BranchConflict.tsx')) 'log names the unresolved TSX file'
@@ -614,15 +602,14 @@ $Scenarios['tsx-conflicts-two-parents-three-children'] = {
 $crashMatrix = @(
     @{ Id = 'after-merge';      Point = 'after-merge:Release_A';     Expect = @('resume=reuse-merge Release_A'); NotExpect = @() },
     @{ Id = 'after-test';       Point = 'after-test:Release_A';      Expect = @('test=reused Release_A'); NotExpect = @() },
-    @{ Id = 'before-approval';  Point = 'before-approval:Release_A'; Expect = @('test=reused Release_A'); NotExpect = @('approval=reused Release_A') },
-    @{ Id = 'after-approval';   Point = 'after-approval:Release_A';  Expect = @('approval=reused Release_A'); NotExpect = @() },
+    @{ Id = 'before-push';      Point = 'before-push:Release_A';     Expect = @('test=reused Release_A'); NotExpect = @() },
     @{ Id = 'after-push';       Point = 'after-push:Release_A';      Expect = @(); NotExpect = @('resume=reuse-merge Release_A') },
     @{ Id = 'child-after-test'; Point = 'after-test:A1';             Expect = @('resume=reuse-merge A1', 'test=reused A1'); NotExpect = @() }
 )
 function Invoke-CrashScenario {
     param($Matrix)
     $e = New-TestEnv "crash-$($Matrix.Id)"
-    $r1 = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_CRASH_AT = $Matrix.Point }
+    $r1 = Invoke-Sync $e -EnvVars @{ CASCADE_MERGE_CRASH_AT = $Matrix.Point }
     Assert-That ($r1.ExitCode -eq 137) "run 1 was hard-killed at '$($Matrix.Point)' (exit $($r1.ExitCode))"
     $sd = Get-StateDir $e
     Assert-That (Test-Path (Join-Path $sd 'run-state.json')) 'progress was saved before the kill'
@@ -635,7 +622,7 @@ function Invoke-CrashScenario {
     foreach ($x in $Matrix.NotExpect) { Assert-That (-not $r2.Output.Contains($x)) "resume output does NOT contain '$x'" }
     Assert-AllSynced $e -ExpectSinglePush
     Assert-Clean $e
-    if ($Matrix.Id -eq 'after-test' -or $Matrix.Id -eq 'before-approval') {
+    if ($Matrix.Id -eq 'after-test' -or $Matrix.Id -eq 'before-push') {
         $tip = Get-Tip $e 'Release_A'
         Assert-That ((Get-TestedCount $e $tip) -eq 1) 'Release_A merge commit was tested exactly once (not again after resume)'
     }
@@ -648,7 +635,7 @@ foreach ($m in $crashMatrix) { $Scenarios["crash-$($m.Id)"] = @{ CrashMatrix = $
 
 $Scenarios['supervisor-auto-resumes-after-crash'] = {
     $e = New-TestEnv 'sup-resume'
-    $r = Invoke-Sync $e -Supervised -ScriptArgs @('-RetryDelaySec', '1') -EnvVars @{ BRANCH_SYNC_CRASH_AT = 'after-test:Release_A' }
+    $r = Invoke-Sync $e -Supervised -ScriptArgs @('-RetryDelaySec', '1') -EnvVars @{ CASCADE_MERGE_CRASH_AT = 'after-test:Release_A' }
     Assert-That ($r.ExitCode -eq 0) "supervisor finished OK on its own (exit $($r.ExitCode))"
     Assert-That ($r.Output -match 'attempt 1 ended with exit code 137') 'attempt 1 was hard-killed'
     Assert-That ($r.Output -match 'resuming in 1 s') 'supervisor decided to resume by itself'
@@ -665,7 +652,7 @@ $Scenarios['supervisor-restarts-after-external-kill'] = {
     # Same as a person ending the script's process (Task Manager / Stop-Process) while a test runs.
     $e = New-TestEnv 'sup-extkill'
     Write-File $e.HangFlag 'x'
-    $r = Invoke-Sync $e -Supervised -NoWait -ScriptArgs @('-RetryDelaySec', '3') -EnvVars @{ BS_HANG_FLAG = $e.HangFlag; BRANCH_SYNC_TEST_TIMEOUT_SEC = '600' }
+    $r = Invoke-Sync $e -Supervised -NoWait -ScriptArgs @('-RetryDelaySec', '3') -EnvVars @{ BS_HANG_FLAG = $e.HangFlag; CASCADE_MERGE_TEST_TIMEOUT_SEC = '600' }
     Assert-That (Wait-ForText $r 'test=start Release_A' 120) 'run reached the Release_A test'
     Remove-Item -LiteralPath $e.HangFlag -Force          # so the test passes after the restart
     $victims = @(Get-SyncChildPids 'sup-extkill')
@@ -686,9 +673,9 @@ $Scenarios['supervisor-restarts-when-agent-files-are-uncommitted'] = {
     # moves the repo to another branch. The restart must still work, and the files must come back.
     $e = New-TestEnv 'sup-uncommitted' -AgentUncommitted
     Write-File $e.HangFlag 'x'
-    $r = Invoke-Sync $e -Supervised -NoWait -ScriptArgs @('-RetryDelaySec', '3') -EnvVars @{ BS_HANG_FLAG = $e.HangFlag; BRANCH_SYNC_TEST_TIMEOUT_SEC = '600' }
+    $r = Invoke-Sync $e -Supervised -NoWait -ScriptArgs @('-RetryDelaySec', '3') -EnvVars @{ BS_HANG_FLAG = $e.HangFlag; CASCADE_MERGE_TEST_TIMEOUT_SEC = '600' }
     Assert-That (Wait-ForText $r 'test=start Release_A' 120) 'run reached the Release_A test'
-    $scriptInRepo = Join-Path $e.Repo '.opencode\branch-sync\scripts\branch-sync.ps1'
+    $scriptInRepo = Join-Path $e.Repo '.opencode\cascade-merge\scripts\cascade-merge.ps1'
     Assert-That (-not (Test-Path -LiteralPath $scriptInRepo)) 'precondition: the agent files are gone from the folder during the run (stashed)'
     Remove-Item -LiteralPath $e.HangFlag -Force
     $victims = @(Get-SyncChildPids 'sup-uncommitted')
@@ -730,7 +717,7 @@ $Scenarios['supervisor-gives-up-after-max-attempts'] = {
 
 $Scenarios['stale-checkpoint-remote-moved'] = {
     $e = New-TestEnv 'stale-cp'
-    $r1 = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_CRASH_AT = 'after-test:Release_A' }
+    $r1 = Invoke-Sync $e -EnvVars @{ CASCADE_MERGE_CRASH_AT = 'after-test:Release_A' }
     Assert-That ($r1.ExitCode -eq 137) 'run 1 killed after Release_A tests'
     # somebody pushes to Release_A while the script is down
     Invoke-G $e.Root @('clone', '-q', $e.Remote, 'other') | Out-Null
@@ -755,7 +742,7 @@ $Scenarios['stale-checkpoint-remote-moved'] = {
 $Scenarios['lock-and-stuck-test'] = {
     $e = New-TestEnv 'lock-stuck'
     Write-File $e.HangFlag 'x'
-    $vars = @{ BS_HANG_FLAG = $e.HangFlag; BRANCH_SYNC_TEST_TIMEOUT_SEC = '40' }
+    $vars = @{ BS_HANG_FLAG = $e.HangFlag; CASCADE_MERGE_TEST_TIMEOUT_SEC = '40' }
     $r1 = Invoke-Sync $e -EnvVars $vars -NoWait
     Assert-That (Wait-ForText $r1 'test=start Release_A' 120) 'run 1 reached the (hanging) Release_A test'
     $r2 = Invoke-Sync $e -EnvVars $vars
@@ -776,7 +763,7 @@ $Scenarios['lock-and-stuck-test'] = {
 $Scenarios['stuck-merge'] = {
     $e = New-TestEnv 'stuck-merge'
     Write-File $e.MergeHangFlag 'x'
-    $r = Invoke-Sync $e -EnvVars @{ BS_MERGE_HANG_FLAG = $e.MergeHangFlag; BRANCH_SYNC_MERGE_TIMEOUT_SEC = '20' }
+    $r = Invoke-Sync $e -EnvVars @{ BS_MERGE_HANG_FLAG = $e.MergeHangFlag; CASCADE_MERGE_MERGE_TIMEOUT_SEC = '20' }
     Assert-That ($r.ExitCode -eq 7) "run finished red (exit $($r.ExitCode))"
     Assert-That ($r.Output -match "merge for 'Release_B' exceeded") 'stuck merge of Release_B was detected and stopped'
     Assert-That ((Get-Tip $e 'Release_B') -eq $e.Tips['Release_B']) 'Release_B was left unchanged'
@@ -792,7 +779,7 @@ $Scenarios['uncommitted-work-recovered-after-kill'] = {
     $e = New-TestEnv 'stash-recover'
     Write-File (Join-Path $e.Repo 'app.txt') "app v1 - my uncommitted edit`n"
     Write-File (Join-Path $e.Repo 'scratch.txt') "my untracked notes`n"
-    $r1 = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_CRASH_AT = 'after-merge:Release_A' }
+    $r1 = Invoke-Sync $e -EnvVars @{ CASCADE_MERGE_CRASH_AT = 'after-merge:Release_A' }
     Assert-That ($r1.ExitCode -eq 137) 'run 1 hard-killed'
     Assert-That ((Get-CurrentBranch $e) -eq 'main') 'the killed script left the repo on main (as expected)'
     Assert-That ((Get-StashCount $e) -eq 1) 'your work is sitting in the auto-stash'
@@ -808,7 +795,7 @@ $Scenarios['uncommitted-work-recovered-after-kill'] = {
 
 $Scenarios['one-branch-throws-others-continue'] = {
     $e = New-TestEnv 'isolate-throw'
-    $r = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_THROW_AT = 'Release_B' }
+    $r = Invoke-Sync $e -EnvVars @{ CASCADE_MERGE_THROW_AT = 'Release_B' }
     Assert-That ($r.ExitCode -eq 7) "run finished red (exit $($r.ExitCode))"
     Assert-That ($r.Output -match "unexpected error on 'Release_B'") 'the unexpected error was recorded for Release_B'
     Assert-That (Test-Contains $e 'main' 'Release_A') 'Release_A synced despite the error on Release_B'
@@ -832,7 +819,7 @@ $Scenarios['one-branch-tests-fail-others-continue'] = {
 
 $Scenarios['conflict-resume-while-resolving'] = {
     $e = New-TestEnv 'conflict-open' -WithConflict
-    $r1 = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_CRASH_AT = 'conflict-prompted:Release_C' }
+    $r1 = Invoke-Sync $e -EnvVars @{ CASCADE_MERGE_CRASH_AT = 'conflict-prompted:Release_C' }
     Assert-That ($r1.ExitCode -eq 137) "run 1 killed while Release_C's conflict was open (exit $($r1.ExitCode))"
     Assert-That ($r1.Output.Contains('attempting automatic conflict resolution')) 'run 1 attempted automatic conflict resolution'
     Assert-That (-not $r1.Output.Contains('How should')) 'run 1 did not show a conflict-resolution popup'
@@ -851,8 +838,8 @@ $Scenarios['conflict-resume-while-resolving'] = {
 
 $Scenarios['unresolved-conflict-logged-and-skipped'] = {
     $e = New-TestEnv 'conflict-skipped' -WithConflict
-    $run = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_TEST_FORCE_UNRESOLVED = 'Release_C' }
-    $logDir = Join-Path $e.Repo ('.opencode\branch-sync\conflict-logs\' + (Get-Date -Format 'yyyy-MM-dd'))
+    $run = Invoke-Sync $e -EnvVars @{ CASCADE_MERGE_TEST_FORCE_UNRESOLVED = 'Release_C' }
+    $logDir = Join-Path $e.Repo ('.opencode\cascade-merge\conflict-logs\' + (Get-Date -Format 'yyyy-MM-dd'))
     Assert-That ($run.ExitCode -eq 7) "run reports the unresolved conflict (exit $($run.ExitCode))"
     Assert-That ((Get-Tip $e 'Release_C') -eq $e.Tips['Release_C']) 'unresolved Release_C remains unchanged'
     Assert-That (Test-Contains $e 'main' 'Release_A') 'unrelated Release_A still synced'
@@ -867,7 +854,7 @@ $Scenarios['unresolved-conflict-logged-and-skipped'] = {
 
 $Scenarios['conflict-resume-after-resolved'] = {
     $e = New-TestEnv 'conflict-done' -WithConflict
-    $r1 = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_CRASH_AT = 'after-merge:Release_C' }
+    $r1 = Invoke-Sync $e -EnvVars @{ CASCADE_MERGE_CRASH_AT = 'after-merge:Release_C' }
     Assert-That ($r1.ExitCode -eq 137) "run 1 killed after the conflict was resolved and committed (exit $($r1.ExitCode))"
     $r2 = Invoke-Sync $e -ScriptArgs @('-Resume')
     Assert-That ($r2.ExitCode -eq 0) "resume exited 0 (got $($r2.ExitCode))"
@@ -881,7 +868,7 @@ $Scenarios['conflict-resume-after-resolved'] = {
 
 $Scenarios['corrupt-state-file'] = {
     $e = New-TestEnv 'corrupt'
-    $r1 = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_CRASH_AT = 'after-test:Release_A' }
+    $r1 = Invoke-Sync $e -EnvVars @{ CASCADE_MERGE_CRASH_AT = 'after-test:Release_A' }
     Assert-That ($r1.ExitCode -eq 137) 'run 1 killed'
     Write-File (Join-Path (Get-StateDir $e) 'run-state.json') '{ this is not json'
     $r2 = Invoke-Sync $e -ScriptArgs @('-Resume')
@@ -894,7 +881,7 @@ $Scenarios['corrupt-state-file'] = {
 
 $Scenarios['fresh-discards-saved-run'] = {
     $e = New-TestEnv 'fresh'
-    $r1 = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_CRASH_AT = 'after-test:Release_A' }
+    $r1 = Invoke-Sync $e -EnvVars @{ CASCADE_MERGE_CRASH_AT = 'after-test:Release_A' }
     Assert-That ($r1.ExitCode -eq 137) 'run 1 killed'
     $r2 = Invoke-Sync $e -ScriptArgs @('-Fresh')
     Assert-That ($r2.ExitCode -eq 0) "fresh run exited 0 (got $($r2.ExitCode))"
@@ -904,41 +891,30 @@ $Scenarios['fresh-discards-saved-run'] = {
     Assert-Clean $e
 }
 
-$Scenarios['resume-question-answered-yes'] = {
-    $e = New-TestEnv 'resume-prompt'
-    $r1 = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_CRASH_AT = 'after-merge:Release_A' }
+$Scenarios['no-flag-continues-saved-run'] = {
+    $e = New-TestEnv 'resume-default'
+    $r1 = Invoke-Sync $e -EnvVars @{ CASCADE_MERGE_CRASH_AT = 'after-merge:Release_A' }
     Assert-That ($r1.ExitCode -eq 137) 'run 1 killed'
-    $r2 = Invoke-Sync $e   # no -Resume / -Fresh: the script asks (scripted answer: y)
+    $r2 = Invoke-Sync $e   # no -Resume / -Fresh: the saved run is continued without asking
     Assert-That ($r2.ExitCode -eq 0) "exited 0 (got $($r2.ExitCode))"
-    Assert-That ($r2.Output -match 'resume the interrupted run\?') 'the script asked whether to resume'
-    Assert-That ($r2.Output -match 'resume=yes') 'answering y resumed the run'
+    Assert-That ($r2.Output -match 'continuing the interrupted run') 'reported that it continues the saved run'
+    Assert-That ($r2.Output -match 'resume=yes') 'the run resumed'
     Assert-That ($r2.Output -match 'resume=reuse-merge Release_A') 'saved merge was reused'
     Assert-AllSynced $e -ExpectSinglePush
     Assert-Clean $e
 }
 
-$Scenarios['resume-question-answered-no'] = {
-    $e = New-TestEnv 'resume-no'
-    $r1 = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_CRASH_AT = 'after-merge:Release_A' }
-    Assert-That ($r1.ExitCode -eq 137) 'run 1 killed'
-    $r2 = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_ANSWERS = ('n,' + $AllYes) }
-    Assert-That ($r2.ExitCode -eq 0) "exited 0 (got $($r2.ExitCode))"
-    Assert-That ($r2.Output -match 'resume=no') 'answering n started a fresh run'
-    Assert-That (-not $r2.Output.Contains('resume=reuse-merge')) 'nothing from the old run was reused'
-    Assert-AllSynced $e
-    Assert-Clean $e
-}
-
-$Scenarios['declined-plan-changes-nothing'] = {
-    $e = New-TestEnv 'declined'
-    $r = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_ANSWERS = 'n' }
-    $scriptSource = Get-Content -LiteralPath (Join-Path $e.Repo '.opencode\branch-sync\scripts\branch-sync.ps1') -Raw
-    Assert-That ($r.ExitCode -eq 0) "exited 0 (got $($r.ExitCode))"
-    Assert-That ($r.Output -match 'declined-before-run') 'declined plan reported'
-    Assert-That ($scriptSource -notmatch 'System\.Windows\.Forms|ShowDialog|MessageBox') 'script contains no modal popup APIs'
-    Assert-That ($r.Output -notmatch 'confirm=.*\(dialog\)|confirm=.*\(messagebox\)') 'run used no GUI confirmation'
-    Assert-That ((Get-TotalPushes $e) -eq 0) 'nothing was pushed'
-    Assert-That ((Get-Tip $e 'Release_A') -eq $e.Tips['Release_A']) 'Release_A unchanged'
+$Scenarios['script-never-asks-for-input'] = {
+    $e = New-TestEnv 'no-input'
+    $scriptDir = Join-Path $e.Repo '.opencode\cascade-merge\scripts'
+    foreach ($name in 'cascade-merge.ps1', 'cascade-merge-supervised.ps1') {
+        $src = Get-Content -LiteralPath (Join-Path $scriptDir $name) -Raw
+        Assert-That ($src -notmatch 'Read-Host|System\.Windows\.Forms|ShowDialog|MessageBox') "$name has no input or popup calls"
+    }
+    $r = Invoke-Sync $e
+    Assert-That ($r.ExitCode -eq 0) "exited 0 without any input (got $($r.ExitCode))"
+    Assert-That ($r.Output -match 'CASCADE MERGE PLAN') 'the plan was shown'
+    Assert-AllSynced $e -ExpectSinglePush
     Assert-Clean $e
 }
 
@@ -965,7 +941,7 @@ $Scenarios['main-guard-still-enforced'] = {
 $Scenarios['real-process-kill'] = {
     $e = New-TestEnv 'real-kill'
     Write-File $e.HangFlag 'x'
-    $r1 = Invoke-Sync $e -EnvVars @{ BS_HANG_FLAG = $e.HangFlag; BRANCH_SYNC_TEST_TIMEOUT_SEC = '900' } -NoWait
+    $r1 = Invoke-Sync $e -EnvVars @{ BS_HANG_FLAG = $e.HangFlag; CASCADE_MERGE_TEST_TIMEOUT_SEC = '900' } -NoWait
     Assert-That (Wait-ForText $r1 'test=start Release_A' 120) 'run 1 is inside the (hanging) Release_A test'
     Stop-Tree -ProcId $r1.Proc.Id          # a real hard kill of the whole process tree
     $r1.Proc.WaitForExit()
@@ -976,46 +952,6 @@ $Scenarios['real-process-kill'] = {
     Assert-That ($r2.ExitCode -eq 0) "resume exited 0 (got $($r2.ExitCode))"
     Assert-That ($r2.Output -match 'lock=stale') 'stale lock taken over'
     Assert-That ($r2.Output -match 'resume=reuse-merge Release_A') 'the merge finished before the kill was reused'
-    Assert-AllSynced $e -ExpectSinglePush
-    Assert-Clean $e
-}
-
-# Set (or add) one property in the throw-away repo's config, e.g. reuseApprovalOnResume=false.
-function Set-ConfigProperty {
-    param($E, [string]$Name, $Value)
-    $cfgPath = Join-Path $E.Repo '.opencode\branch-sync\config\branch-sync.json'
-    $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
-    $cfg | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
-    Write-File $cfgPath ($cfg | ConvertTo-Json -Depth 8)
-}
-
-$Scenarios['resume-reuses-approval'] = {
-    # crash-after-approval already proves the default; this pins the behaviour down explicitly:
-    # with reuseApprovalOnResume=true (default) the exact same commit is not asked for again.
-    $e = New-TestEnv 'reuse-approval-on'
-    $r1 = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_CRASH_AT = 'after-approval:Release_A' }
-    Assert-That ($r1.ExitCode -eq 137) "run 1 was hard-killed right after Release_A was approved (exit $($r1.ExitCode))"
-    $r2 = Invoke-Sync $e -ScriptArgs @('-Resume')
-    Assert-That ($r2.ExitCode -eq 0) "resume exited 0 (got $($r2.ExitCode))"
-    Assert-That (-not $r2.Output.Contains('resume the interrupted run?')) '-Resume skipped the resume question'
-    Assert-That ($r2.Output -match 'resume=reuse-merge Release_A') 'the finished merge was reused'
-    Assert-That ($r2.Output -match 'approval=reused Release_A') 'the earlier approval of the same commit was reused'
-    Assert-AllSynced $e -ExpectSinglePush
-    Assert-Clean $e
-}
-
-$Scenarios['resume-approval-disabled-asks-again'] = {
-    # reuseApprovalOnResume=false: a resume must ask for the push again even for the same commit.
-    $e = New-TestEnv 'reuse-approval-off'
-    Set-ConfigProperty $e 'reuseApprovalOnResume' $false
-    $r1 = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_CRASH_AT = 'after-approval:Release_A' }
-    Assert-That ($r1.ExitCode -eq 137) "run 1 was hard-killed right after Release_A was approved (exit $($r1.ExitCode))"
-    $r2 = Invoke-Sync $e -ScriptArgs @('-Resume')
-    Assert-That ($r2.ExitCode -eq 0) "resume exited 0 (got $($r2.ExitCode))"
-    Assert-That (-not $r2.Output.Contains('resume the interrupted run?')) '-Resume skipped the resume question'
-    Assert-That ($r2.Output -match 'resume=reuse-merge Release_A') 'the finished merge was still reused'
-    Assert-That (-not $r2.Output.Contains('approval=reused Release_A')) 'the old approval was NOT reused'
-    Assert-That ($r2.Output -match 'branch-sync:confirm=y \(scripted\)') 'the push was confirmed again on resume'
     Assert-AllSynced $e -ExpectSinglePush
     Assert-Clean $e
 }
@@ -1034,11 +970,10 @@ $Scenarios['resume-without-saved-run-is-fresh'] = {
 $Scenarios['fresh-after-resume-does-not-double-push'] = {
     # Interrupt a run, resume it, then interrupt the resume and finish fresh: still one push each.
     $e = New-TestEnv 'resume-fresh-mix'
-    $r1 = Invoke-Sync $e -EnvVars @{ BRANCH_SYNC_CRASH_AT = 'after-test:Release_A' }
+    $r1 = Invoke-Sync $e -EnvVars @{ CASCADE_MERGE_CRASH_AT = 'after-test:Release_A' }
     Assert-That ($r1.ExitCode -eq 137) 'run 1 killed after Release_A tests'
-    $r2 = Invoke-Sync $e -ScriptArgs @('-Resume') -EnvVars @{ BRANCH_SYNC_CRASH_AT = 'after-push:A1' }
+    $r2 = Invoke-Sync $e -ScriptArgs @('-Resume') -EnvVars @{ CASCADE_MERGE_CRASH_AT = 'after-push:A1' }
     Assert-That ($r2.ExitCode -eq 137) 'resume was killed again, right after A1 was pushed'
-    Assert-That (-not $r2.Output.Contains('resume the interrupted run?')) '-Resume skipped the resume question'
     Assert-That ($r2.Output -match 'resume=reuse-merge Release_A') 'the resume reused the earlier merge'
     $r3 = Invoke-Sync $e -ScriptArgs @('-Fresh')
     Assert-That ($r3.ExitCode -eq 0) "fresh run exited 0 (got $($r3.ExitCode))"
@@ -1052,7 +987,7 @@ $Scenarios['fresh-after-resume-does-not-double-push'] = {
 if ($List) { $Scenarios.Keys | ForEach-Object { Write-Host $_ }; return }
 
 New-Item -ItemType Directory -Force -Path $TestRoot | Out-Null
-Write-Host "branch-sync resume tests  (work area: $TestRoot)" -ForegroundColor Cyan
+Write-Host "cascade-merge resume tests  (work area: $TestRoot)" -ForegroundColor Cyan
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $summary = @()
 foreach ($name in $Scenarios.Keys) {
