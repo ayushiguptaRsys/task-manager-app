@@ -114,7 +114,7 @@ $script:state = @{
 }
 $script:abortSync = $false
 
-# --- resume / lock / timeout settings (see "Resume" in .opencode/agent/cascade-merge.md) ----
+# --- resume / lock / timeout settings (see "Stopping and starting again" in .opencode/cascade-merge/README.md) ----
 $script:runId            = $null     # id of the current (or resumed) run
 $script:runState         = $null     # in-memory copy of state/run-state.json (null in dry-run)
 $script:resuming         = $false    # true when continuing an interrupted run
