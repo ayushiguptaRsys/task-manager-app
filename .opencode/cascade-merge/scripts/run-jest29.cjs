@@ -1,11 +1,15 @@
 'use strict';
 
+// Runs the Jest 29 CLI that is nested under jest/node_modules for a worktree.
+// Usage: node run-jest29.cjs <sourceDir> [extra jest args...]
+
 const fs = require('fs');
 const path = require('path');
 
 const sourceDir = path.resolve(process.argv[2] || process.cwd());
 const extraArgs = process.argv.slice(3);
 
+// The top-level jest-cli is SPFx's Jest 25, so only the nested Jest 29 CLI is accepted.
 function resolveCli(nodeModules) {
   const nested = path.join(nodeModules, 'jest', 'node_modules', 'jest-cli');
   if (fs.existsSync(path.join(nested, 'package.json'))) {

@@ -48,7 +48,6 @@ $script:excludePRs       = @()
 $script:targets          = @()
 $script:allowBranchRelation = $true
 $script:syncMode         = 'pr-only'  # 'pr-only', 'prefix-only', 'both'
-$script:discoveredPrefixBranches = @()
 # Conflict email (optional). Disabled unless the config enables it and smtpHost/from are set.
 $script:emailEnabled          = $false
 $script:emailSmtpHost         = ''
@@ -137,6 +136,7 @@ function Write-Step {
 }
 
 function Write-Log {
+    # Prints a "cascade-merge:<label>=<json>" line (parsed by the agent and the tests); long payloads are truncated.
     param([string]$Label, $Object)
     $json = $null
     try {
@@ -175,6 +175,7 @@ function Test-ThrowPoint {
 }
 
 function Get-ResultKindLabel {
+    # Short upper-case label for a branch result action, used in the summaries.
     param([string]$Action)
     switch ($Action) {
         'updated'            { return 'PUSHED' }
@@ -191,6 +192,7 @@ function Get-ResultKindLabel {
 }
 
 function Format-SummaryCodeList {
+    # Formats items as a comma-separated list of `code` spans, or $Empty when there are none.
     param([string[]]$Items, [string]$Empty = 'none')
     if ($null -eq $Items -or @($Items).Count -eq 0) {
         return $Empty
@@ -199,6 +201,7 @@ function Format-SummaryCodeList {
 }
 
 function Format-SummaryCodePair {
+    # Formats @{ branch; base } items as `branch` -> `base`, or "none".
     param([array]$Items)
     if ($null -eq $Items -or @($Items).Count -eq 0) {
         return 'none'
@@ -207,6 +210,7 @@ function Format-SummaryCodePair {
 }
 
 function Resolve-CascadeMergeFilePath {
+    # Resolves a path relative to the cascade-merge home folder; rooted paths are returned unchanged.
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
     if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }
@@ -311,6 +315,7 @@ function Get-SyncSummaryMarkdown {
 }
 
 function Write-LiveSyncSummary {
+    # Rewrites the live summary file so progress can be followed while the run is going.
     if ([string]::IsNullOrWhiteSpace($script:liveSummaryFile)) { return }
     try {
         $path = Resolve-CascadeMergeFilePath -Path $script:liveSummaryFile
@@ -333,6 +338,7 @@ function Write-LiveSyncSummary {
 }
 
 function Add-BranchResult {
+    # Records the outcome of one branch and refreshes the live summary.
     param(
         [string]$Branch,
         [string]$Source,
@@ -353,6 +359,7 @@ function Add-BranchResult {
 }
 
 function Invoke-Git {
+    # Runs git and returns its combined output. Throws on failure unless -MustSucceed $false (then check $LASTEXITCODE).
     param(
         [string[]]$ArgList,
         [string]$Dir,
@@ -384,6 +391,7 @@ function Invoke-Git {
 }
 
 function Invoke-GithubApi {
+    # Calls the GitHub REST API with the run's token and returns the raw web response.
     param(
         [string]$Method = 'GET',
         [string]$Path,
@@ -411,6 +419,7 @@ function Invoke-GithubApi {
 }
 
 function Invoke-GithubApiJson {
+    # Same as Invoke-GithubApi, but returns the parsed JSON body ($null when the body is empty).
     param(
         [string]$Method = 'GET',
         [string]$Path,
@@ -424,6 +433,7 @@ function Invoke-GithubApiJson {
 }
 
 function Get-AllPages {
+    # Fetches every page (100 items each) of a repos/<owner>/<repo>/<Path> list endpoint.
     param([string]$Path)
     $all = @()
     $page = 0
@@ -439,6 +449,7 @@ function Get-AllPages {
 }
 
 function Resolve-RemoteOwnerRepo {
+    # Extracts "owner/repo" from an https or ssh GitHub remote URL; $null if it does not match.
     param([string]$Url)
     $u = [string]$Url
     $m = [regex]::Match($u, '^(?:https?://|git@|ssh://git@)[^/:]*[:/]([^/]+)/([^/]+?)(?:\.git)?/?$')
@@ -449,6 +460,7 @@ function Resolve-RemoteOwnerRepo {
 }
 
 function Resolve-RepoFullName {
+    # Returns "owner/repo" from GITHUB_REPOSITORY, else from the origin remote URL.
     if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_REPOSITORY)) {
         return $env:GITHUB_REPOSITORY.Trim()
     }
@@ -486,6 +498,7 @@ function Resolve-DefaultBranch {
 }
 
 function Get-GitHubToken {
+    # Returns GITHUB_TOKEN, else the github.com password stored by git's credential helper.
     if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
         return $env:GITHUB_TOKEN
     }
@@ -515,6 +528,7 @@ function Get-GitHubToken {
 }
 
 function Get-OpenPrs {
+    # Lists the open PRs, oldest first, with the fields the branch plan needs.
     $items = Get-AllPages -Path 'pulls?state=open&sort=created&direction=asc'
     $prs = @()
     foreach ($p in $items) {
@@ -566,6 +580,7 @@ function Add-PrComment {
 }
 
 function Notify-Pr {
+    # Comments on the node's PR, unless comments are off, the mode is prefix-only, or the branch is a release branch.
     param(
         [hashtable]$Node,
         [string]$Message
@@ -597,6 +612,7 @@ function Notify-Pr {
 }
 
 function Test-GitRef {
+    # True when origin/<Ref> exists as a remote-tracking branch.
     param(
         [string]$Dir,
         [string]$Ref
@@ -656,6 +672,7 @@ function Test-PRExcluded {
 }
 
 function Read-ExclusionFile {
+    # Reads one entry per line from a file in the home folder, ignoring blank lines and # comments.
     param([string]$FileName)
     $path = Join-Path $script:homeRoot $FileName
     if (-not (Test-Path -LiteralPath $path)) { return @() }
@@ -673,6 +690,7 @@ function Read-ExclusionFile {
 }
 
 function Invoke-GitFetch {
+    # Fetches origin, retrying without --prune if pruning fails.
     param([string]$Dir)
     $null = Invoke-Git -ArgList @('fetch', '--prune', 'origin') -Dir $Dir -MustSucceed $false
     if ($LASTEXITCODE -ne 0) {
@@ -692,6 +710,7 @@ function Get-RecoveryFilePath {
 }
 
 function Save-RecoveryState {
+    # Writes recovery.json (original branch, stash, pid) so a killed run can be undone by the next run.
     param([string]$RepoDir)
     try {
         $path = Get-RecoveryFilePath
@@ -817,6 +836,7 @@ function Get-RunStatePath { return (Resolve-CascadeMergeFilePath -Path 'state\ru
 function Get-RunLockPath  { return (Resolve-CascadeMergeFilePath -Path 'state\run.lock') }
 
 function Test-RunnerProcessAlive {
+    # True when the pid is still a PowerShell process that started before the lock was written (not a reused pid).
     param([int]$ProcId, [string]$StartedAt)
     if ($ProcId -le 0) { return $false }
     $proc = Get-Process -Id $ProcId -ErrorAction SilentlyContinue
@@ -834,6 +854,7 @@ function Test-RunnerProcessAlive {
 }
 
 function Enter-RunLock {
+    # Takes the run lock. Returns $false when another live run holds it; a lock left by a dead process is taken over.
     $path = Get-RunLockPath
     $dir = Split-Path -Parent $path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
@@ -871,6 +892,7 @@ function Enter-RunLock {
 }
 
 function Exit-RunLock {
+    # Releases the run lock if this process owns it.
     if (-not $script:lockHeld) { return }
     try {
         $path = Get-RunLockPath
@@ -935,6 +957,7 @@ public static class CascadeMergeJob {
 }
 
 function Stop-ProcessTree {
+    # Kills a process and all of its child processes.
     param([int]$ProcId)
     if ($ProcId -le 0 -or $ProcId -eq $PID) { return }
     try { & taskkill.exe /PID $ProcId /T /F 2>&1 | Out-Null } catch { }
@@ -999,6 +1022,7 @@ function Invoke-ProcessWithTimeout {
 function Get-NowIso { return (Get-Date).ToUniversalTime().ToString('o') }
 
 function Save-RunState {
+    # Writes run-state.json (skipped in dry-run).
     if ($script:dryRun -or $null -eq $script:runState) { return }
     try {
         $script:runState.lastActivity = Get-NowIso
@@ -1035,12 +1059,14 @@ function Get-PhaseText {
 }
 
 function Format-TimeLocal {
+    # Converts an ISO timestamp to local "yyyy-MM-dd HH:mm"; returns the input unchanged if it cannot be parsed.
     param([string]$Iso)
     try { return ([datetime]::Parse($Iso, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)).ToLocalTime().ToString('yyyy-MM-dd HH:mm') }
     catch { return $Iso }
 }
 
 function Read-RunStateFile {
+    # Loads run-state.json as a hashtable; $null when it is missing or unreadable.
     $path = Get-RunStatePath
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     try {
@@ -1079,6 +1105,7 @@ function Get-NodeState {
 }
 
 function Set-NodeState {
+    # Merges $Fields into the saved progress of one branch and writes the state file.
     param([string]$Branch, [hashtable]$Fields)
     if ($null -eq $script:runState) { return }
     if (-not $script:runState.nodes.ContainsKey($Branch)) { $script:runState.nodes[$Branch] = @{} }
@@ -1088,6 +1115,7 @@ function Set-NodeState {
 }
 
 function Get-CheckpointRef {
+    # Name of the git ref that keeps this branch's merge commit alive for a resume.
     param([string]$Branch)
     $safe = ($Branch -replace '[^A-Za-z0-9._/-]', '_')
     return "refs/cascade-merge/$($script:runId)/$safe"
@@ -1109,6 +1137,7 @@ function Save-MergeCheckpoint {
 }
 
 function Clear-NodeCheckpoint {
+    # Drops a branch's saved progress: its checkpoint ref, its kept worktree and its state entry.
     param([string]$Branch, [string]$RepoDir)
     if ($null -eq $script:runState) { return }
     $saved = Get-NodeState -Branch $Branch
@@ -1276,6 +1305,7 @@ function Complete-RunState {
 }
 
 function Restore-LocalWorkspace {
+    # Removes the merge worktrees, checks out the original branch again and re-applies the auto-stash.
     Remove-AllMergeWorktrees
     if (-not $script:usingLocalRepo -or [string]::IsNullOrWhiteSpace($script:localRepoRoot)) {
         return
@@ -1327,6 +1357,7 @@ function Restore-LocalWorkspace {
 }
 
 function Get-PhysicalNodeModules {
+    # Returns the real node_modules folder of a project (following a junction); $null if there is none.
     param([string]$ProjectRoot)
     $link = Join-Path $ProjectRoot 'node_modules'
     if (-not (Test-Path -LiteralPath $link)) {
@@ -1344,6 +1375,7 @@ function Get-PhysicalNodeModules {
 }
 
 function Invoke-Jest29 {
+    # Runs the tests for one branch in the foreground (test hook, configured testCommand, or Jest 29). $true when they pass.
     param(
         [string]$SourceDir,
         [string]$Branch
@@ -1397,6 +1429,7 @@ function Invoke-Jest29 {
 }
 
 function Get-ParallelJestWorkers {
+    # Jest --maxWorkers for each run, so that testParallel runs together share the CPU cores.
     $limit = [Math]::Max(1, [int]$script:testParallel)
     $cores = [Environment]::ProcessorCount
     if ($cores -lt 1) { $cores = 1 }
@@ -1410,6 +1443,7 @@ function Get-JestLogTail {
 }
 
 function Prepare-MergedBranch {
+    # Checkpoints a merged branch and collects what the parallel test queue needs for it.
     param($Item, [string]$RepoDir)
     $node = $Item.Node
     $workDir = [string]$Item.WorkDir
@@ -1420,7 +1454,7 @@ function Prepare-MergedBranch {
     $headSha = $headSha.Trim()
     $saved = Get-NodeState -Branch $branch
     $null = Connect-SharedNodeModules -WorkDir $workDir -RepoDir $RepoDir
-    Sync-GeneratedStyleTypes -WorkDir $workDir -RepoDir $RepoDir
+    Sync-GeneratedStyleTypes -WorkDir $workDir
     $reused = ($script:resuming -and $saved -and $headSha -and ([string]$saved.testedSha -eq $headSha))
     $partial = @()
     if ($Item.PartialFiles) { $partial = @($Item.PartialFiles) }
@@ -1435,6 +1469,7 @@ function Prepare-MergedBranch {
 }
 
 function Start-ParallelJest {
+    # Starts Jest for one branch in the background, writing its output to a temp log file.
     param($Prepared)
     $branch = [string]$Prepared.Node.Branch
     $sourceDir = (Get-Item -LiteralPath $Prepared.WorkDir).FullName
@@ -1495,6 +1530,7 @@ function Complete-ParallelJest {
 }
 
 function Start-WaveTests {
+    # Starts queued test runs until testParallel are running. Reused and foreground-only branches are handled inline.
     $limit = [Math]::Max(1, [int]$script:testParallel)
     while ($script:waveRunning.Count -lt $limit -and $script:wavePending.Count -gt 0) {
         $prep = $script:wavePending.Dequeue()
@@ -1530,6 +1566,7 @@ function Start-WaveTests {
 }
 
 function Harvest-WaveTests {
+    # Collects the background test runs that have finished or timed out.
     $still = New-Object System.Collections.ArrayList
     foreach ($job in @($script:waveRunning)) {
         $done = Complete-ParallelJest -Job $job
@@ -1541,6 +1578,7 @@ function Harvest-WaveTests {
 }
 
 function Pump-WaveTests {
+    # Collects finished test runs, then starts queued ones.
     Harvest-WaveTests
     Start-WaveTests
 }
@@ -1662,6 +1700,7 @@ function Ensure-LocalReportExcluded {
 }
 
 function Initialize-Workspace {
+    # Prepares the repo to work in (the local repo after stashing uncommitted changes, or an isolated clone) and outputs its path.
     if (-not $script:useIsolatedClone) {
         $workDir = (& git rev-parse --show-toplevel 2>$null | Select-Object -First 1)
         if ([string]::IsNullOrWhiteSpace($workDir)) {
@@ -1799,7 +1838,6 @@ function Resolve-FlatTargetPlan {
     # release/child grouping). The parent-child relationship is inferred from
     # git history: a release is a top-level branch (no listed ancestor); every
     # other branch is a child of its nearest listed ancestor.
-    $script:flatInferred = @()
     $group       = @{}
     $releaseList = [System.Collections.ArrayList]@()
 
@@ -1888,10 +1926,6 @@ function Resolve-FlatTargetPlan {
     $entries = @()
     foreach ($root in $releaseList) {
         $children = @(New-BranchTreeChildren -Parent $root -ChildrenByParent $group)
-        $script:flatInferred += @{
-            Release  = $root
-            Children = @($children | ForEach-Object { $_.Branch })
-        }
         $entries += @{
             Release     = $root
             PrNumber    = 0
@@ -1904,6 +1938,7 @@ function Resolve-FlatTargetPlan {
 }
 
 function New-BranchTreeChildren {
+    # Builds the nested child list under $Parent from the parent -> children map; $Path stops cycles.
     param(
         [string]$Parent,
         [hashtable]$ChildrenByParent,
@@ -1926,6 +1961,7 @@ function New-BranchTreeChildren {
 }
 
 function Add-PlanChildLines {
+    # Adds indented plan lines for the child branches, recursively.
     param(
         [System.Collections.Generic.List[string]]$Lines,
         [object[]]$Children,
@@ -1945,6 +1981,7 @@ function Add-PlanChildLines {
 }
 
 function Set-BranchTreeMetadata {
+    # Marks children that have open PRs into two parents as Detached, and records PR authors for the emails.
     param(
         [object[]]$Children,
         [string]$Parent,
@@ -1970,6 +2007,7 @@ function Set-BranchTreeMetadata {
 }
 
 function Test-Branch {
+    # Installs dependencies (cached by package-lock hash) and runs the tests for a branch. $true when they pass.
     param(
         [string]$WorkDir,
         [string]$Branch
@@ -1995,15 +2033,13 @@ function Test-Branch {
                 Remove-Item -LiteralPath $buildDir -Recurse -Force
             }
             New-Item -ItemType Directory -Force -Path (Split-Path $buildDir) | Out-Null
-            $work = Invoke-Git -ArgList @('worktree', 'add', '--detach', $buildDir, 'HEAD') -Dir $WorkDir -MustSucceed $false
+            $null = Invoke-Git -ArgList @('worktree', 'add', '--detach', $buildDir, 'HEAD') -Dir $WorkDir -MustSucceed $false
             if ($LASTEXITCODE -ne 0) {
                 Write-Host "::error::git worktree add failed for $Branch"
                 return $false
             }
-            $null = $work
             $projectRoot = $buildDir
             Write-Host "cascade-merge:test=deps $Branch"
-            $setupFailed = $false
             Push-Location -LiteralPath $buildDir
             try {
             $lockFile = Join-Path $buildDir 'package-lock.json'
@@ -2026,7 +2062,6 @@ function Test-Branch {
                         Write-Host "::error::npm ci failed for $Branch"
                         $script:lastTestOutput = @($ciLog | Select-Object -Last 25)
                         $ciLog | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }
-                        $setupFailed = $true
                         return $false
                     }
                     Write-Host "cascade-merge:test=node-modules-installed"
@@ -2089,6 +2124,7 @@ function Test-Branch {
 }
 
 function Get-GitPathLines {
+    # Keeps only the file paths from git output, dropping warnings and log lines.
     param($Output)
     $paths = @()
     foreach ($line in @($Output)) {
@@ -2107,12 +2143,14 @@ function Get-UnmergedPaths {
 }
 
 function Get-StagedMergePaths {
+    # Files the merge staged without a conflict (added, copied, modified, renamed or deleted).
     param([string]$WorkDir)
     $out = Invoke-Git -ArgList @('diff', '--name-only', '--cached', '--diff-filter=ACMRD') -Dir $WorkDir -MustSucceed $false
     return @(Get-GitPathLines -Output $out)
 }
 
 function Undo-InProgressMerge {
+    # Aborts the merge in progress; also switches back to the main branch unless -LeaveOnBranch.
     param(
         [string]$WorkDir,
         [bool]$LeaveOnBranch = $false
@@ -2134,6 +2172,7 @@ function Get-ConflictLogPath {
 }
 
 function Write-ConflictLog {
+    # Appends one entry to this run's conflict log.
     param([string]$Title, [string]$Source, [string]$Branch, [string[]]$Lines)
     $path = Get-ConflictLogPath
     $dir = Split-Path -Parent $path
@@ -2164,6 +2203,7 @@ function Get-ConflictStatusCodes {
 }
 
 function Get-ConflictKindText {
+    # Plain-English description of a two-letter conflict status code.
     param([string]$Code, [string]$Source, [string]$Branch)
     switch ($Code) {
         'UU' { return 'both sides changed this file' }
@@ -2252,6 +2292,7 @@ function Get-ConflictFileDetails {
 }
 
 function Register-MergeConflict {
+    # Records an unresolved conflict everywhere it is reported: log, summary, PR comment and email.
     param(
         [hashtable]$Node,
         [string]$Source,
@@ -2692,6 +2733,7 @@ function Get-SummaryAttachments {
 }
 
 function Send-ConflictEmail {
+    # Emails the developer and the person running the tool about a conflict, once per source/branch pair.
     param(
         [hashtable]$Node,
         [string]$Source,
@@ -2908,6 +2950,7 @@ function Send-SummaryEmail {
 }
 
 function Read-WorktreeText {
+    # Reads a file as UTF-8 and notes a BOM. A NUL byte in the first 8 KB marks it as binary.
     param([string]$FullPath)
     $bytes = [System.IO.File]::ReadAllBytes($FullPath)
     $bom = $false
@@ -2927,6 +2970,7 @@ function Read-WorktreeText {
 }
 
 function Convert-ConflictText {
+    # Resolves diff3 conflict blocks where only one side changed a line (or both made the same change). $null if any block would lose a change.
     param([string]$Text)
     $nl = "`n"
     if ($Text.Contains("`r`n")) { $nl = "`r`n" }
@@ -3010,6 +3054,7 @@ function Convert-ConflictText {
 }
 
 function Write-WorktreeText {
+    # Writes text as UTF-8, with a BOM only when the original file had one.
     param(
         [string]$FullPath,
         [string]$Text,
@@ -3031,6 +3076,7 @@ function Write-WorktreeText {
 }
 
 function Get-WorktreePath {
+    # Full path of a repo-relative file inside a worktree.
     param(
         [string]$WorkDir,
         [string]$File
@@ -3039,39 +3085,8 @@ function Get-WorktreePath {
     return (Join-Path $WorkDir $rel)
 }
 
-function Show-ConflictFiles {
-    param(
-        [string]$WorkDir,
-        [string[]]$Files
-    )
-    Write-Host 'cascade-merge: conflicted files:'
-    foreach ($file in @($Files)) {
-        Write-Host ("  {0}" -f $file)
-        $full = Get-WorktreePath -WorkDir $WorkDir -File $file
-        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
-        $read = Read-WorktreeText -FullPath $full
-        if ($read.Binary) {
-            Write-Host '    (binary file)'
-            continue
-        }
-        $lines = @($read.Text -split "`r`n|`n", -1)
-        $shown = 0
-        $inside = $false
-        foreach ($line in $lines) {
-            if ($line.StartsWith('<<<<<<< ')) { $inside = $true }
-            if (-not $inside) { continue }
-            Write-Host ("    {0}" -f $line)
-            $shown++
-            if ($line.StartsWith('>>>>>>> ')) { $inside = $false }
-            if ($shown -ge 40) {
-                Write-Host '    ...(truncated)'
-                break
-            }
-        }
-    }
-}
-
 function Get-GitStageBlob {
+    # Blob id of a conflicted file at a merge stage (1 = base, 2 = ours, 3 = theirs); $null if that stage is absent.
     param([string]$WorkDir, [int]$Stage, [string]$File)
     $out = Invoke-Git -ArgList @('rev-parse', '--verify', '--quiet', ":${Stage}:$File") -Dir $WorkDir -MustSucceed $false
     if ($LASTEXITCODE -ne 0) { return $null }
@@ -3081,6 +3096,7 @@ function Get-GitStageBlob {
 }
 
 function Test-ResolveFileByGitDiff {
+    # Resolves a file when only one side really changed it (or both made the same change).
     param([string]$WorkDir, [string]$File)
     $ours = Get-GitStageBlob -WorkDir $WorkDir -Stage 2 -File $File
     $theirs = Get-GitStageBlob -WorkDir $WorkDir -Stage 3 -File $File
@@ -3102,6 +3118,7 @@ function Test-ResolveFileByGitDiff {
 }
 
 function Export-GitStageFile {
+    # Writes the content of a file at a merge stage to $OutPath.
     param(
         [string]$WorkDir,
         [int]$Stage,
@@ -3116,6 +3133,7 @@ function Export-GitStageFile {
 }
 
 function Test-ResolveFileByGitMergeFile {
+    # Re-merges the three stage versions with git merge-file and keeps the result only if no change is lost.
     param(
         [string]$WorkDir,
         [string]$File
@@ -3173,6 +3191,7 @@ function Test-ResolveFileByGitMergeFile {
 }
 
 function Resolve-UnmergedFiles {
+    # Tries each safe auto-resolve strategy per file. Returns the resolved and unresolved files and how each was resolved.
     param(
         [string]$WorkDir,
         [string[]]$Files
@@ -3219,20 +3238,6 @@ function Resolve-UnmergedFiles {
     return @{ resolved = @($resolved); unresolved = @($unresolved); methods = $methods }
 }
 
-function Restore-ConflictFileToOurs {
-    param(
-        [string]$WorkDir,
-        [string]$File
-    )
-    Invoke-Git -ArgList @('checkout', '--ours', '--', $File) -Dir $WorkDir -MustSucceed $false | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Invoke-Git -ArgList @('rm', '-f', '--', $File) -Dir $WorkDir -MustSucceed $false | Out-Null
-        return ($LASTEXITCODE -eq 0)
-    }
-    Invoke-Git -ArgList @('add', '--', $File) -Dir $WorkDir -MustSucceed $false | Out-Null
-    return ($LASTEXITCODE -eq 0)
-}
-
 function Complete-MergeCommit {
     param([string]$WorkDir)
     Invoke-Git -ArgList @('commit', '--no-edit') -Dir $WorkDir -MustSucceed $false | Out-Null
@@ -3240,6 +3245,7 @@ function Complete-MergeCommit {
 }
 
 function Disconnect-WorktreeNodeModules {
+    # Removes the node_modules junction from a worktree (never the shared folder it points to).
     param([string]$WorkDir)
     $nodeModulesLink = Join-Path $WorkDir 'node_modules'
     if (-not (Test-Path -LiteralPath $nodeModulesLink)) { return }
@@ -3251,6 +3257,7 @@ function Disconnect-WorktreeNodeModules {
 }
 
 function Connect-SharedNodeModules {
+    # Links the repo's node_modules into a worktree. $true when a junction was created.
     param([string]$WorkDir, [string]$RepoDir)
     if ([string]::IsNullOrWhiteSpace($RepoDir) -or $WorkDir -eq $RepoDir) { return $false }
     $src = Join-Path $RepoDir 'node_modules'
@@ -3275,7 +3282,7 @@ function Sync-GeneratedStyleTypes {
     # errors after a merge). The stubs are types-only - jest maps
     # *.module.scss to identity-obj-proxy at runtime, so the stub file itself
     # is never executed - so an index signature is both accurate and safe.
-    param([string]$WorkDir, [string]$RepoDir)
+    param([string]$WorkDir)
     if ([string]::IsNullOrWhiteSpace($WorkDir)) { return }
     $workSrc = Join-Path $WorkDir 'src'
     if (-not (Test-Path -LiteralPath $workSrc)) { return }
@@ -3318,6 +3325,7 @@ function New-MergeWorktree {
 }
 
 function Remove-MergeWorktree {
+    # Removes one merge worktree and forgets it.
     param([string]$RepoDir, [string]$WorkDir)
     if ([string]::IsNullOrWhiteSpace($WorkDir)) { return }
     Disconnect-WorktreeNodeModules -WorkDir $WorkDir
@@ -3346,24 +3354,8 @@ function Remove-AllMergeWorktrees {
     }
 }
 
-function Invoke-OneGitMerge {
-    param([string]$WorkDir, [string]$Source)
-    $previousEap = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $null = & git -C $WorkDir -c merge.conflictStyle=diff3 merge --no-ff --no-edit "origin/$Source" 2>&1
-        $code = $LASTEXITCODE
-        $unmerged = @()
-        if ($code -ne 0) {
-            $raw = & git -C $WorkDir diff --name-only --diff-filter=U 2>&1
-            $unmerged = @(Get-GitPathLines -Output $raw)
-        }
-        return @{ ExitCode = [int]$code; Unmerged = @($unmerged) }
-    }
-    finally { $ErrorActionPreference = $previousEap }
-}
-
 function Invoke-ParallelGitMerges {
+    # Runs one git merge per item in parallel under a shared timeout. Returns ExitCode, Unmerged and TimedOut per branch.
     param([object[]]$Items)
     $map = @{}
     if (@($Items).Count -eq 0) { return $map }
@@ -3382,8 +3374,9 @@ function Invoke-ParallelGitMerges {
         $psi.RedirectStandardError = $true
         $mp = [System.Diagnostics.Process]::Start($psi)
         try { [void][CascadeMergeJob]::Assign($WorkDir, $mp.Handle) } catch { }
-        $outTask = $mp.StandardOutput.ReadToEndAsync()
-        $errTask = $mp.StandardError.ReadToEndAsync()
+        # Drain both pipes, or git blocks once an output buffer is full.
+        $null = $mp.StandardOutput.ReadToEndAsync()
+        $null = $mp.StandardError.ReadToEndAsync()
         $mp.WaitForExit()
         $code = $mp.ExitCode
         try { [CascadeMergeJob]::Release($WorkDir) } catch { }
@@ -3447,6 +3440,7 @@ function Invoke-ParallelGitMerges {
 }
 
 function Set-BranchTestFailed {
+    # Records a test failure for a branch and comments on its PR.
     param([hashtable]$Node, [string[]]$OutputLines)
     $branch = $Node.Branch
     $source = $Node.Source
@@ -3467,6 +3461,7 @@ function Set-BranchTestFailed {
 }
 
 function Publish-MergedBranch {
+    # Pushes a tested merge (unless skipPush) and records the result. Never pushes to the main branch.
     param([hashtable]$Node, [string]$WorkDir, [string]$HeadSha, [string[]]$PartialFiles)
     $branch = $Node.Branch
     $source = $Node.Source
@@ -3523,6 +3518,7 @@ function Publish-MergedBranch {
 }
 
 function Complete-MergedBranch {
+    # Checkpoints, tests and publishes a branch whose merge is committed. In dry-run it only records the merge.
     param([hashtable]$Node, [string]$WorkDir, [string]$RepoDir, [string[]]$PartialFiles)
     $branch = $Node.Branch
     $source = $Node.Source
@@ -3542,7 +3538,7 @@ function Complete-MergedBranch {
     $headSha = $headSha.Trim()
     $saved = Get-NodeState -Branch $branch
     $null = Connect-SharedNodeModules -WorkDir $WorkDir -RepoDir $RepoDir
-    Sync-GeneratedStyleTypes -WorkDir $WorkDir -RepoDir $RepoDir
+    Sync-GeneratedStyleTypes -WorkDir $WorkDir
     try {
         # Tests that already passed on this exact commit (before an interruption) are not re-run.
         $testReused = ($script:resuming -and $saved -and $headSha -and ([string]$saved.testedSha -eq $headSha))
@@ -3560,6 +3556,7 @@ function Complete-MergedBranch {
 }
 
 function Resolve-MergeConflictForNode {
+    # Auto-resolves a merge conflict without dropping a change. If that is not possible, aborts the merge and reports the conflict.
     param([hashtable]$Node, [string]$WorkDir, [string]$RepoDir, [string[]]$ConflictFiles, [switch]$DeferPublish)
     $branch = $Node.Branch
     $source = $Node.Source
@@ -3640,6 +3637,7 @@ function Register-BranchError {
 }
 
 function Invoke-SyncNodeWave {
+    # Merges a set of branches that do not depend on each other, then resolves, tests and pushes them. Returns branch -> success.
     param([object[]]$Nodes, [string]$RepoDir)
     $okByBranch = @{}
     $prepared = @()
@@ -3818,13 +3816,6 @@ function Invoke-SyncNodeWave {
         }
     }
     Write-Output -NoEnumerate $okByBranch
-}
-
-function Update-Sync {
-    param([hashtable]$Node, [string]$WorkDir)
-    $map = Invoke-SyncNodeWave -Nodes @($Node) -RepoDir $WorkDir
-    if ($map -is [System.Collections.IDictionary]) { return [bool]$map[$Node.Branch] }
-    return $false
 }
 
 # --- setup ---------------------------------------------------------------
@@ -4068,23 +4059,8 @@ try {
 
     # --- report helpers (defined early so every run can write a report) -------
 
-    function Format-CodeList {
-        param([string[]]$Items, [string]$Empty = 'none')
-        if ($null -eq $Items -or @($Items).Count -eq 0) {
-            return $Empty
-        }
-        return (@($Items) | ForEach-Object { '`' + $_.ToString() + '`' }) -join ', '
-    }
-
-    function Format-CodePair {
-        param([array]$Items)
-        if ($null -eq $Items -or @($Items).Count -eq 0) {
-            return 'none'
-        }
-        return (@($Items) | ForEach-Object { '`' + $_.branch + '` -> `' + $_.base + '`' }) -join ', '
-    }
-
     function Get-ReportRunId {
+        # Run id shown in the reports: UTC time, short main SHA and the run mode.
         $sha = $script:mainSha
         $short = ''
         if ($sha) { $short = " ($sha)"; if ($short.Length -gt 9) { $short = " ($($sha.Substring(0,7)))" } }
@@ -4096,6 +4072,7 @@ try {
     }
 
     function Get-DateWiseReportPath {
+        # Path of this run's report: reports/<date>/<name>-<time><ext> next to $BaseReportFile.
         param([string]$BaseReportFile)
         $now = Get-Date
         $dateFolder = $now.ToUniversalTime().ToString('yyyy-MM-dd')
@@ -4109,6 +4086,7 @@ try {
     }
 
     function Get-ReportIssueNumber {
+        # Number of the open GitHub issue titled reportTitle, or $null.
         $q = "repo:$script:repoFullName state:open in:title `"$script:reportTitle`""
         $res = Invoke-GithubApiJson -Path "search/issues?q=$([uri]::EscapeDataString($q))"
         if ($null -ne $res -and $res.total_count -gt 0 -and @($res.items).Count -gt 0) {
@@ -4154,6 +4132,7 @@ try {
     }
 
     function Update-StepReport {
+        # Writes this run's report: session history, a date-wise or local report file, and the GitHub report issue.
         if (-not $script:reportEnabled) {
             Write-Host "cascade-merge:report=disabled"
             return
@@ -4436,7 +4415,6 @@ try {
             (-not (Test-SkipPrefix -Name $_)) -and
             (-not (Test-BranchExcluded -BranchName $_))
         })
-        $script:discoveredPrefixBranches = $allPrefixMatches
         Write-Host "cascade-merge:prefix-discovery=$($allPrefixMatches.Count) branches match prefix '$($script:releasePrefix)'"
     }
 
