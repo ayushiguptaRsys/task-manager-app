@@ -20,6 +20,7 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }
+try { [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }
 try { [Console]::Out.AutoFlush = $true } catch { }
 
 $script:mainBranch    = ''
