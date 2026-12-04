@@ -1,6 +1,5 @@
 ﻿[CmdletBinding()]
 param(
-    [switch]$DryRun,
     # Continue an interrupted run. This is also what happens when neither -Resume nor -Fresh is given.
     [switch]$Resume,
     # Discard any interrupted run and start over.
@@ -11,7 +10,6 @@ param(
 
 if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     $pass = @('-NoProfile', '-STA', '-File', $PSCommandPath)
-    if ($DryRun) { $pass += '-DryRun' }
     if ($Resume) { $pass += '-Resume' }
     if ($Fresh) { $pass += '-Fresh' }
     if ($RestoreOnly) { $pass += '-RestoreOnly' }
@@ -108,14 +106,13 @@ $script:state = @{
     commentFails       = [System.Collections.ArrayList]@()
     wrongBase          = [System.Collections.ArrayList]@()
     nameWarnings       = [System.Collections.ArrayList]@()
-    dryMerge           = [System.Collections.ArrayList]@()
     results            = [System.Collections.ArrayList]@()
 }
 $script:abortSync = $false
 
 # --- resume / lock / timeout settings (see "Stopping and starting again" in .opencode/cascade-merge/README.md) ----
 $script:runId            = $null     # id of the current (or resumed) run
-$script:runState         = $null     # in-memory copy of state/run-state.json (null in dry-run)
+$script:runState         = $null     # in-memory copy of state/run-state.json
 $script:resuming         = $false    # true when continuing an interrupted run
 $script:lockHeld         = $false    # true once this process owns state/run.lock
 $script:discardedNodes   = $null     # saved nodes thrown away by -Fresh (cleaned after workspace init)
@@ -180,7 +177,6 @@ function Get-ResultKindLabel {
     switch ($Action) {
         'updated'            { return 'PUSHED' }
         'tested-not-pushed'  { return 'TESTED-OK' }
-        'dry-merge'          { return 'DRY-MERGE' }
         'conflict'           { return 'CONFLICT' }
         'test-failed'        { return 'TEST-FAIL' }
         'push-failed'        { return 'PUSH-FAIL' }
@@ -257,10 +253,7 @@ function Get-SyncSummaryMarkdown {
     if ($script:abortSync) {
         $lines += '- **Aborted:** user stopped the sync after a merge conflict. Later branches were not updated.'
     }
-    if ($script:dryRun) {
-        $lines += "- **Dry-run merges that would apply:** $(Format-SummaryCodeList @($script:state.dryMerge))"
-    }
-    if ($script:skipPush -and -not $script:dryRun) {
+    if ($script:skipPush) {
         $lines += "- **Tested, not pushed (skipPush):** $(Format-SummaryCodeList @($script:state.testedNotPushed))"
     }
     if (@($script:state.results).Count -gt 0) {
@@ -671,24 +664,6 @@ function Test-PRExcluded {
     return (@($script:excludePRs) -contains $PrNumber)
 }
 
-function Read-ExclusionFile {
-    # Reads one entry per line from a file in the home folder, ignoring blank lines and # comments.
-    param([string]$FileName)
-    $path = Join-Path $script:homeRoot $FileName
-    if (-not (Test-Path -LiteralPath $path)) { return @() }
-    try {
-        $lines = @(Get-Content -LiteralPath $path -ErrorAction Stop | Where-Object { 
-            $line = [string]$_
-            -not [string]::IsNullOrWhiteSpace($line) -and -not $line.TrimStart().StartsWith('#')
-        })
-        return @($lines | ForEach-Object { $_.Trim() })
-    }
-    catch {
-        Write-Host "::warning::could not read $FileName : $($_.Exception.Message)"
-        return @()
-    }
-}
-
 function Invoke-GitFetch {
     # Fetches origin, retrying without --prune if pruning fails.
     param([string]$Dir)
@@ -1022,8 +997,8 @@ function Invoke-ProcessWithTimeout {
 function Get-NowIso { return (Get-Date).ToUniversalTime().ToString('o') }
 
 function Save-RunState {
-    # Writes run-state.json (skipped in dry-run).
-    if ($script:dryRun -or $null -eq $script:runState) { return }
+    # Writes run-state.json.
+    if ($null -eq $script:runState) { return }
     try {
         $script:runState.lastActivity = Get-NowIso
         $script:runState.pid = $PID
@@ -1190,13 +1165,6 @@ function Get-ResumableCheckpoint {
 
 function Initialize-RunState {
     # Decides fresh vs resume and prepares $script:runState. Called once the plan is known.
-    if ($script:dryRun) {
-        $script:runState = $null
-        if (Test-Path -LiteralPath (Get-RunStatePath)) {
-            Write-Host 'cascade-merge: note - an interrupted run exists and can be resumed (run again without -DryRun).'
-        }
-        return
-    }
     $loaded = Read-RunStateFile
     # NOTE: must not be named $resume/$Resume - that would shadow the [switch]$Resume parameter
     # (PowerShell is case-insensitive) and make -Resume silently do nothing.
@@ -1261,7 +1229,7 @@ function Remove-StaleCheckpoints {
     # After the workspace is ready: delete checkpoint refs of OTHER runs and worktrees left by a
     # discarded run, so nothing accumulates.
     param([string]$RepoDir)
-    if ($script:dryRun -or $null -eq $script:runState) { return }
+    if ($null -eq $script:runState) { return }
     if ($script:discardedNodes) {
         foreach ($k in @($script:discardedNodes.Keys)) {
             $wt = [string]$script:discardedNodes[$k].wtPath
@@ -1282,7 +1250,7 @@ function Remove-StaleCheckpoints {
 function Complete-RunState {
     # The run finished normally (whatever the branch outcomes): nothing is left to resume.
     param([string]$RepoDir)
-    if ($script:dryRun -or $null -eq $script:runState) { return }
+    if ($null -eq $script:runState) { return }
     if ($RepoDir -and $script:runId) {
         $refs = @(Invoke-Git -ArgList @('for-each-ref', '--format=%(refname)', "refs/cascade-merge/$($script:runId)/") -Dir $RepoDir -MustSucceed $false)
         foreach ($r in $refs) {
@@ -2677,10 +2645,6 @@ function Test-EmailReady {
     # Config gate shared by conflict and summary mail. Logs why an email was skipped.
     param([string]$Kind, [string]$Branch, [string]$Source)
     if (-not $script:emailEnabled) { return $false }
-    if ($script:dryRun) {
-        Write-Log -Label 'email-skipped-dry-run' -Object @{ kind = $Kind; branch = $Branch; source = $Source }
-        return $false
-    }
     if ([string]::IsNullOrWhiteSpace($script:emailSmtpHost) -or [string]::IsNullOrWhiteSpace($script:emailFrom)) {
         if (Test-OutlookAvailable) {
             Write-Host 'cascade-merge:email-delivery=outlook'
@@ -2866,7 +2830,7 @@ function Send-SummaryEmail {
         }
     }
     foreach ($result in @($script:state.results)) {
-        if (@('updated', 'tested-not-pushed', 'dry-merge', 'conflict', 'test-failed', 'push-failed', 'error') -notcontains [string]$result.action) { continue }
+        if (@('updated', 'tested-not-pushed', 'conflict', 'test-failed', 'push-failed', 'error') -notcontains [string]$result.action) { continue }
         $branchName = [string]$result.branch
         $authorLogin = ''
         if ($script:branchAuthors -and $script:branchAuthors.ContainsKey($branchName)) { $authorLogin = [string]$script:branchAuthors[$branchName] }
@@ -3518,17 +3482,11 @@ function Publish-MergedBranch {
 }
 
 function Complete-MergedBranch {
-    # Checkpoints, tests and publishes a branch whose merge is committed. In dry-run it only records the merge.
+    # Checkpoints, tests and publishes a branch whose merge is committed.
     param([hashtable]$Node, [string]$WorkDir, [string]$RepoDir, [string[]]$PartialFiles)
     $branch = $Node.Branch
     $source = $Node.Source
     if ($null -eq $PartialFiles) { $PartialFiles = @() }
-    if ($script:dryRun) {
-        [void]$script:state.dryMerge.Add("$source -> $branch")
-        Write-Log -Label 'dry-merge-ok' -Object @{ branch = $branch; source = $source }
-        Add-BranchResult -Branch $branch -Source $source -Action 'dry-merge' -Reason 'dry run - merge succeeds; nothing pushed'
-        return $true
-    }
     Test-ThrowPoint -Branch $branch
     # The merge is committed: checkpoint it (git ref + state file) so an interruption from here on
     # never forces this merge, or its conflict resolution, to be redone.
@@ -3765,8 +3723,7 @@ function Invoke-SyncNodeWave {
     # moves on to the next branch instead of aborting the whole run.
     # Several branches in one wave share the test time. Crash and resume-test hooks stay on the
     # one-by-one path so a killed run still stops at the same step.
-    $useFastWave = -not $script:dryRun `
-        -and [string]::IsNullOrWhiteSpace([string]$env:CASCADE_MERGE_CRASH_AT) `
+    $useFastWave = [string]::IsNullOrWhiteSpace([string]$env:CASCADE_MERGE_CRASH_AT) `
         -and [string]::IsNullOrWhiteSpace([string]$env:CASCADE_MERGE_THROW_AT) `
         -and [string]::IsNullOrWhiteSpace([string]$env:CASCADE_MERGE_TEST_CMD) `
         -and ([int]$script:testParallel -gt 1) `
@@ -3851,11 +3808,9 @@ try {
         Copy-Item -LiteralPath $jestSrc -Destination $script:jestHelper -Force
     }
 
-    $script:dryRun = $DryRun.IsPresent
     $paused = $false
     $exclude = @()
     $maxReleases = 0
-    $cfgDryRun = $false
 
     if (Test-Path -LiteralPath $script:configPath) {
         $raw = Get-Content -LiteralPath $script:configPath -Raw
@@ -3872,7 +3827,6 @@ try {
                 if ($cfg.PSObject.Properties['syncMode'])      { $script:syncMode = [string]$cfg.syncMode }
                 if ($cfg.PSObject.Properties['testCommand'])   { if ($cfg.testCommand) { $script:testCmd = [string]$cfg.testCommand } }
                 if ($cfg.PSObject.Properties['useTestCommand']) { $script:useTestCommand = [bool]$cfg.useTestCommand }
-                if ($cfg.PSObject.Properties['dryRun'])        { $cfgDryRun = [bool]$cfg.dryRun }
                 if ($cfg.PSObject.Properties['skipPush'])       { $script:skipPush = [bool]$cfg.skipPush }
                 if ($cfg.PSObject.Properties['skipComments'])   { $script:skipComments = [bool]$cfg.skipComments }
                 if ($cfg.PSObject.Properties['email'] -and $null -ne $cfg.email) {
@@ -3971,37 +3925,20 @@ try {
     if ([int]::TryParse([string]$env:CASCADE_MERGE_MERGE_TIMEOUT_SEC, [ref]$envSec) -and $envSec -gt 0) { $script:mergeTimeoutSec = $envSec }
     Write-Host ("cascade-merge:timeouts test={0}s merge={1}s" -f $script:testTimeoutSec, $script:mergeTimeoutSec)
 
-    # Load exclusion files
-    $fileExcludeBranches = Read-ExclusionFile -FileName 'exclude-branches.txt'
-    $fileExcludePRs = Read-ExclusionFile -FileName 'exclude-prs.txt'
-    
-    # Merge file-based exclusions with config-based exclusions
-    foreach ($item in $fileExcludeBranches) {
-      if ($item -match '[*?]') {
-            # Wildcard pattern
-            if ($script:excludePatterns -notcontains $item) {
-                $script:excludePatterns += $item
-            }
-        } else {
-            # Exact name
-            if ($exclude -notcontains $item) {
-                $exclude += $item
-            }
-        }
-    }
-    # Test-BranchExcluded reads this script-scoped list; copy config/file exact names into it.
-    $script:exclude = @($exclude | Select-Object -Unique)
-    
-    # Parse PR numbers from file
-    foreach ($item in $fileExcludePRs) {
+    # Test-BranchExcluded reads this script-scoped list.
+    $exclude = @($exclude | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { ([string]$_).Trim() } | Select-Object -Unique)
+    $script:exclude = $exclude
+
+    # Non-numeric or non-positive PR entries in the config are ignored.
+    $validPRs = @()
+    foreach ($item in @($script:excludePRs)) {
         $num = 0
-        if ([int]::TryParse($item, [ref]$num) -and $num -gt 0) {
-            if ($script:excludePRs -notcontains $num) {
-                $script:excludePRs += $num
-            }
+        if ([int]::TryParse([string]$item, [ref]$num) -and $num -gt 0 -and $validPRs -notcontains $num) {
+            $validPRs += $num
         }
     }
-    
+    $script:excludePRs = $validPRs
+
     if ($exclude.Count -gt 0) {
         Write-Host "cascade-merge:exclude-branches=$($exclude -join ', ')"
     }
@@ -4044,13 +3981,7 @@ try {
         exit 0
     }
 
-    if ($cfgDryRun -and -not $script:dryRun) {
-        $script:dryRun = $true
-    }
-    if ($script:dryRun) {
-        Write-Host "cascade-merge:mode=dry-run (no tests, no pushes, no comments)"
-    }
-    if ($script:skipPush -and -not $script:dryRun) {
+    if ($script:skipPush) {
         $commentNote = if ($script:skipComments) { 'pushes and comments skipped' } else { 'push skipped, comments run' }
         Write-Host "cascade-merge:mode=no-push (tests run, $commentNote)"
     }
@@ -4066,8 +3997,7 @@ try {
         if ($sha) { $short = " ($sha)"; if ($short.Length -gt 9) { $short = " ($($sha.Substring(0,7)))" } }
         $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
         $mode = ''
-        if ($script:dryRun) { $mode = ' [dry-run]' }
-        elseif ($script:skipPush) { $mode = ' [no-push]' }
+        if ($script:skipPush) { $mode = ' [no-push]' }
         return "$stamp$short$mode"
     }
 
@@ -4196,7 +4126,7 @@ try {
                 "## $script:reportTitle",
                 '',
                 'Latest runs for the cascade-merge automation. Each run reports which branches were updated and which had conflicts or failures.',
-                'Every run is recorded, including dry-runs and runs with nothing to sync.',
+                'Every run is recorded, including runs with nothing to sync.',
                 '',
                 '## Run history',
                 '',
@@ -4238,7 +4168,7 @@ try {
             "## $script:reportTitle",
             '',
             'Latest runs for the cascade-merge automation. Each run reports which branches were updated and which had conflicts or failures.'
-            'Every run is recorded, including dry-runs and runs with nothing to sync.',
+            'Every run is recorded, including runs with nothing to sync.',
             '',
             '## Run history',
             '',
@@ -4961,7 +4891,6 @@ try {
         $lbl = switch ($r.action) {
             'updated'            { 'PUSHED     ' }
             'tested-not-pushed'  { 'TESTED OK  ' }
-            'dry-merge'          { 'DRY MERGE  ' }
             'conflict'           { 'CONFLICT   ' }
             'test-failed'        { 'TEST FAIL  ' }
             'push-failed'        { 'PUSH FAIL  ' }
@@ -5026,15 +4955,8 @@ try {
         }
     }
 
-    if ($script:dryRun) {
-        Write-Host 'cascade-merge:dry-run done, nothing was changed'
-        Restore-LocalWorkspace
-        exit 0
-    }
-
     Write-Log -Label 'summary' -Object @{
         paused      = $paused
-        dryRun      = $script:dryRun
         updated     = @($script:state.updated)
         skipped     = @($script:state.skipped)
         conflicts   = @($script:state.conflicts)

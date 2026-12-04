@@ -157,8 +157,7 @@ function New-TestEnv {
   "allowBranchRelation": true,
   "targets": $TargetsJson,
   "reportEnabled": false,
-  "sessionReportFile": "",
-  "dryRun": false
+  "sessionReportFile": ""
 }
 "@
     Write-File (Join-Path $r 'app.txt') "app v1`n"
@@ -440,8 +439,7 @@ $Scenarios['prefix-branch-without-pr-is-synced'] = {
   "syncMode": "both",
   "targets": [],
   "reportEnabled": false,
-  "sessionReportFile": "",
-  "dryRun": false
+  "sessionReportFile": ""
 }
 "@
     Invoke-G $r @('add', '-A') | Out-Null
@@ -485,8 +483,7 @@ $Scenarios['prefix-branch-without-pr-ignored-in-pr-only-mode'] = {
   "syncMode": "pr-only",
   "targets": [],
   "reportEnabled": false,
-  "sessionReportFile": "",
-  "dryRun": false
+  "sessionReportFile": ""
 }
 "@
     Invoke-G $r @('add', '-A') | Out-Null
@@ -503,19 +500,28 @@ $Scenarios['prefix-branch-without-pr-ignored-in-pr-only-mode'] = {
     Assert-Clean $e
 }
 
-$Scenarios['exclude-file-wildcard-skips-branch'] = {
-    # An exact name and a wildcard pattern in exclude-branches.txt must both be skipped,
+$Scenarios['exclude-config-wildcard-skips-branch'] = {
+    # An exact name in exclude and a wildcard pattern in excludePatterns must both be skipped,
     # while the rest of the tree still syncs.
-    $e = New-TestEnv 'exclude-file'
-    $exclFile = Join-Path $e.Repo '.opencode\cascade-merge\exclude-branches.txt'
-    Write-File $exclFile "# my exclusions`nRelease_A`nB*`n"
-    Invoke-G $e.Repo @('add', '.opencode/cascade-merge/exclude-branches.txt') | Out-Null
-    Invoke-G $e.Repo @('commit', '-q', '-m', 'exclusions') | Out-Null
-    Invoke-G $e.Repo @('push', '-q', 'origin', 'work') -AllowFail | Out-Null
+    $e = New-TestEnv 'exclude-config'
+    Write-File (Join-Path $e.Repo '.opencode\cascade-merge\config\cascade-merge.json') @"
+{
+  "paused": false,
+  "skipPush": false,
+  "skipComments": true,
+  "mainBranch": "main",
+  "allowBranchRelation": true,
+  "exclude": ["Release_A"],
+  "excludePatterns": ["B*"],
+  "targets": [ { "release": "Release_A", "children": ["A1", "A2"] }, { "release": "Release_B", "children": ["B1"] } ],
+  "reportEnabled": false,
+  "sessionReportFile": ""
+}
+"@
     $run = Invoke-Sync $e
     Assert-That ($run.ExitCode -eq 0) "script exited 0 (got $($run.ExitCode))"
-    Assert-That ($run.Output -match 'exclude-branches=.*Release_A') 'exact exclusion was loaded from the file'
-    Assert-That ($run.Output -match 'exclude-patterns=.*B\*') 'wildcard pattern was loaded from the file'
+    Assert-That ($run.Output -match 'exclude-branches=.*Release_A') 'exact exclusion was loaded from the config'
+    Assert-That ($run.Output -match 'exclude-patterns=.*B\*') 'wildcard pattern was loaded from the config'
     Assert-That ($run.Output -notmatch 'action=skip') 'the run itself completed without skipping branches'
     Assert-That ((Get-PushCount $e 'A1') -eq 1) 'non-excluded child A1 was synced once'
     Assert-That ((Get-PushCount $e 'A2') -eq 1) 'non-excluded child A2 was synced once'
@@ -523,19 +529,27 @@ $Scenarios['exclude-file-wildcard-skips-branch'] = {
 }
 
 $Scenarios['exclude-config-prs-skips-branch'] = {
-    # Without targets, PR discovery drives the plan. A PR in excludePRs.txt must be ignored.
+    # Without targets, PR discovery drives the plan. A PR in excludePRs must be ignored.
     # This runs offline, so the PR list is empty: the check is that the PR numbers load and
-    # are reported, and that a normal targets run still respects exclude-branches.txt.
-    $e = New-TestEnv 'exclude-pr-file'
-    $prFile = Join-Path $e.Repo '.opencode\cascade-merge\exclude-prs.txt'
-    Write-File $prFile "# skip these`n123`nnot-a-number`n456`n"
-    Invoke-G $e.Repo @('add', '.opencode/cascade-merge/exclude-prs.txt') | Out-Null
-    Invoke-G $e.Repo @('commit', '-q', '-m', 'pr exclusions') | Out-Null
-    Invoke-G $e.Repo @('push', '-q', 'origin', 'work') -AllowFail | Out-Null
+    # are reported, and that non-numeric entries are dropped.
+    $e = New-TestEnv 'exclude-pr-config'
+    Write-File (Join-Path $e.Repo '.opencode\cascade-merge\config\cascade-merge.json') @"
+{
+  "paused": false,
+  "skipPush": false,
+  "skipComments": true,
+  "mainBranch": "main",
+  "allowBranchRelation": true,
+  "excludePRs": [123, "not-a-number", 456],
+  "targets": [ { "release": "Release_A", "children": ["A1", "A2"] }, { "release": "Release_B", "children": ["B1"] } ],
+  "reportEnabled": false,
+  "sessionReportFile": ""
+}
+"@
     $run = Invoke-Sync $e
     Assert-That ($run.ExitCode -eq 0) "script exited 0 (got $($run.ExitCode))"
-    Assert-That ($run.Output -match 'exclude-prs=123, 456' ) 'numeric PR exclusions were loaded from the file'
-    Assert-That ($run.Output -notmatch 'exclude-prs=.*not-a-number') 'non-numeric PR lines were ignored'
+    Assert-That ($run.Output -match 'exclude-prs=123, 456' ) 'numeric PR exclusions were loaded from the config'
+    Assert-That ($run.Output -notmatch 'exclude-prs=.*not-a-number') 'non-numeric PR entries were ignored'
     Assert-Clean $e
 }
 
@@ -553,8 +567,7 @@ $Scenarios['date-wise-report-folders'] = {
   "reportEnabled": true,
   "reportFile": "cascade-merge-report.md",
   "reportDateWise": true,
-  "sessionReportFile": "",
-  "dryRun": false
+  "sessionReportFile": ""
 }
 "@
     $run = Invoke-Sync $e
@@ -915,15 +928,6 @@ $Scenarios['script-never-asks-for-input'] = {
     Assert-That ($r.ExitCode -eq 0) "exited 0 without any input (got $($r.ExitCode))"
     Assert-That ($r.Output -match 'CASCADE MERGE PLAN') 'the plan was shown'
     Assert-AllSynced $e -ExpectSinglePush
-    Assert-Clean $e
-}
-
-$Scenarios['dry-run-pushes-nothing-saves-nothing'] = {
-    $e = New-TestEnv 'dryrun'
-    $r = Invoke-Sync $e -ScriptArgs @('-DryRun')
-    Assert-That ($r.ExitCode -eq 0) "exited 0 (got $($r.ExitCode))"
-    Assert-That ((Get-TotalPushes $e) -eq 0) 'nothing was pushed'
-    Assert-That (-not (Test-Path (Join-Path (Get-StateDir $e) 'run-state.json'))) 'no run state was saved in dry-run'
     Assert-Clean $e
 }
 

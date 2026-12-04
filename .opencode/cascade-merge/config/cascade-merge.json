@@ -8,7 +8,7 @@
   "testCommand": "npm run build",
   "useTestCommand": true,
   "syncMode": "pr-only",
-  "exclude": [],
+  "exclude": ["Release-5", "Release-6"],
   "excludePatterns": [],
   "excludePRs": [],
   "skipPrefixes": ["Backup"],
@@ -24,9 +24,8 @@
   "sessionReportFile": "",
   "workspace": null,
   "nodeModulesCache": null,
-  "dryRun": false,
   "email": {
     "enabled": true,
-    "cc": []
+    "cc": ["atharv.daflapurkar@rsystems.com"]
   }
 }

@@ -20,7 +20,6 @@
 #>
 [CmdletBinding()]
 param(
-    [switch]$DryRun,
     # Applies to the first attempt only ("-Fresh" discards old progress; otherwise saved progress is continued).
     [switch]$Resume,
     [switch]$Fresh,
@@ -132,7 +131,6 @@ $exitCode = 1
 while ($true) {
     $attempt++
     $childArgs = @('-NoProfile', '-STA', '-File', ('"{0}"' -f $syncScript))
-    if ($DryRun) { $childArgs += '-DryRun' }
     if ($attempt -eq 1) {
         if ($Resume) { $childArgs += '-Resume' }
         if ($Fresh) { $childArgs += '-Fresh' }

@@ -49,7 +49,6 @@ The tool is careful. It never changes `main`, and it tests every branch before i
 | **Pull**           | Get the newest version of a branch from GitHub.                                   |
 | **Force-push**     | A push that deletes the other changes on GitHub. It is dangerous.                 |
 | **Conflict**       | Two branches changed the same line in different ways.                             |
-| **Dry run**        | A test run. It only shows what would happen. It changes nothing.                  |
 | **Run**            | One full use of the tool, from start to end. One run updates many branches.       |
 | **Agent**          | The AI helper (OpenCode) that starts the tool for you.                            |
 | **Workflow**       | A list of steps that GitHub runs by itself.                                       |
@@ -68,11 +67,16 @@ The OpenCode agent's instructions are in `.opencode/agent/cascade-merge.md`. In 
 | **resume cascade-merge**    | `.opencode/cascade-merge/scripts/cascade-merge-supervised.ps1 -Resume` |
 | **run cascade-merge fresh** | `.opencode/cascade-merge/scripts/cascade-merge-supervised.ps1 -Fresh`  |
 
+These are not three different jobs. The tool decides what to do from its saved progress:
+
+- **run** and **resume** do the same thing. If a previous run was interrupted, both continue it; if there is nothing to continue, both start a new run. Use **resume** after a crash, Ctrl+C or the 60-minute timeout; it is the clearer wording, not a different mode.
+- **fresh** is the only one that ignores the saved progress. Use it only when you want the tool to recheck every branch instead of reusing what the last run finished. It never undoes anything already pushed to GitHub.
+
 The agent never runs it again by itself after it ends. If the 60-minute shell timeout runs out, it asks you to say **resume cascade-merge**.
 
 ### 3.2 Don't change the settings
 
-The agent doesn't change `.opencode/cascade-merge/config/cascade-merge.json` unless you clearly ask for that exact change. Only a person turns `dryRun` or `email` on or off. These settings decide whether real branches change and whether real people get emails.
+The agent doesn't change `.opencode/cascade-merge/config/cascade-merge.json` unless you clearly ask for that exact change. Only a person turns `paused` or `email` on or off. These settings decide whether real branches change and whether real people get emails.
 
 ---
 
@@ -200,25 +204,19 @@ For testing, you can write the branch names yourself in `targets`. Then the tool
 
 ## 7. Branches you want to skip
 
-If you don't want the tool to change a branch, add it to one of these. The tool will never change it.
+If you don't want the tool to change a branch, add it to one of these settings in `config/cascade-merge.json`. The tool will never change it.
 
-| Where                                          | What to write                                             |
-| ---------------------------------------------- | --------------------------------------------------------- |
-| `skipPrefixes` setting                         | How the branch name starts. We use `["Backup"]`.          |
-| `exclude` setting                              | The full branch name.                                     |
-| `excludePatterns` setting                      | A name pattern. `*` means "any text". Example: `"WIP-*"`. |
-| `excludePRs` setting                           | The PR number.                                            |
-| `.opencode/cascade-merge/exclude-branches.txt` | Branch names or patterns, one on each line.               |
-| `.opencode/cascade-merge/exclude-prs.txt`      | PR numbers, one on each line.                             |
+| Setting           | What to write                                             |
+| ----------------- | --------------------------------------------------------- |
+| `skipPrefixes`    | How the branch name starts. We use `["Backup"]`.          |
+| `exclude`         | The full branch name.                                     |
+| `excludePatterns` | A name pattern. `*` means "any text". Example: `"WIP-*"`. |
+| `excludePRs`      | The PR number.                                            |
 
-In the text files, a line that starts with `#` is a note. The tool ignores it.
-
-```text
-# full names
-old-feature
-
-# patterns
-WIP-*
+```json
+"exclude": ["Release-5", "Release-6"],
+"excludePatterns": ["WIP-*", "*-temp"],
+"excludePRs": [123]
 ```
 
 ---
@@ -298,6 +296,7 @@ You can stop a run at any time. Nothing breaks.
 
 - The tool saves its progress after every step.
 - To continue: say **run cascade-merge** or **resume cascade-merge**. Both continue from where it stopped.
+- You do not need **fresh** just because a run stopped. A normal stop, a crash, or a push made while it was stopped are all handled by **run**/**resume**.
 - To start again from the beginning: say **run cascade-merge fresh**. The tool forgets which steps the last run finished, and checks every branch again. It doesn't undo anything on GitHub: branches that were already updated stay updated, and the tool skips them.
 - When it continues, it doesn't repeat work that is already done.
 - If someone pushed to a branch while the tool was stopped, the tool does that branch again.
@@ -322,7 +321,7 @@ While a run is going, you can open `.opencode/cascade-merge/cascade-merge-live-s
 
 ## 12. Emails
 
-Email is **on** in this repo. The same emails are sent when you start the tool by hand and when GitHub starts it. A dry run never sends emails.
+Email is **on** in this repo. The same emails are sent when you start the tool by hand and when GitHub starts it.
 
 ### 12.1 Two kinds of email
 
@@ -390,7 +389,6 @@ All settings are in `.opencode/cascade-merge/config/cascade-merge.json`. Only a 
 | Setting               | Value in this repo        | What it does                                                                                                                 |
 | --------------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `paused`              | `false`                   | `true` = the tool doesn't run at all.                                                                                        |
-| `dryRun`              | `false`                   | `true` = the tool only shows what it would do.                                                                               |
 | `skipPush`            | `false`                   | `true` = merge and test, but don't push.                                                                                     |
 | `skipComments`        | `true`                    | `true` = don't write comments on PRs.                                                                                        |
 | `mainBranch`          | `main`                    | The name of the main branch.                                                                                                 |
@@ -470,8 +468,8 @@ Do this check two times: once with **Esc**, and once by closing OpenCode.
 ### 15.3 Using the tool in a new repo
 
 1. Make a test release branch, for example `Release_TestSync`. Make two child branches, each with a PR into it.
-2. Set `dryRun` to `true` and run the tool. Check the list of branches it shows.
-3. Set `dryRun` to `false`. Add a commit to `main`. Check that the change reaches all three branches.
+2. Set `skipPush` to `true` and run the tool. Check the list of branches it merges and tests.
+3. Set `skipPush` to `false`. Add a commit to `main`. Check that the change reaches all three branches.
 4. Run it again. Check that nothing new happens.
 5. Make a conflict and a failing test. Check that those branches are not pushed.
 6. Check that the tool can't push to `main`.
