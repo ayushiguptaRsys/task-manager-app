@@ -150,7 +150,6 @@ function New-TestEnv {
     }
     Write-File (Join-Path $dest 'config\cascade-merge.json') @"
 {
-  "paused": false,
   "skipPush": false,
   "skipComments": true,
     "mainBranch": "main",
@@ -430,7 +429,6 @@ $Scenarios['prefix-branch-without-pr-is-synced'] = {
     # because Initialize-Workspace stashes and checks out main before discovery reads it.
     Write-File (Join-Path $r '.opencode\cascade-merge\config\cascade-merge.json') @"
 {
-  "paused": false,
   "skipPush": false,
   "skipComments": true,
   "mainBranch": "main",
@@ -474,7 +472,6 @@ $Scenarios['prefix-branch-without-pr-ignored-in-pr-only-mode'] = {
 
     Write-File (Join-Path $r '.opencode\cascade-merge\config\cascade-merge.json') @"
 {
-  "paused": false,
   "skipPush": false,
   "skipComments": true,
   "mainBranch": "main",
@@ -506,7 +503,6 @@ $Scenarios['exclude-config-wildcard-skips-branch'] = {
     $e = New-TestEnv 'exclude-config'
     Write-File (Join-Path $e.Repo '.opencode\cascade-merge\config\cascade-merge.json') @"
 {
-  "paused": false,
   "skipPush": false,
   "skipComments": true,
   "mainBranch": "main",
@@ -535,7 +531,6 @@ $Scenarios['exclude-config-prs-skips-branch'] = {
     $e = New-TestEnv 'exclude-pr-config'
     Write-File (Join-Path $e.Repo '.opencode\cascade-merge\config\cascade-merge.json') @"
 {
-  "paused": false,
   "skipPush": false,
   "skipComments": true,
   "mainBranch": "main",
@@ -558,7 +553,6 @@ $Scenarios['date-wise-report-folders'] = {
     $e = New-TestEnv 'date-wise'
     Write-File (Join-Path $e.Repo '.opencode\cascade-merge\config\cascade-merge.json') @"
 {
-  "paused": false,
   "skipPush": false,
   "skipComments": true,
   "mainBranch": "main",

@@ -230,10 +230,6 @@ function Get-SyncSummaryMarkdown {
         $lines += "- **Result:** crashed - $note"
         $lines += ''
     }
-    elseif ($status -eq 'paused') {
-        $lines += '- **Result:** paused via config. Nothing was changed.'
-        $lines += ''
-    }
     elseif ($status -eq 'complete' -and -not [string]::IsNullOrWhiteSpace($script:liveSummaryNote)) {
         $lines += "- **Result:** $($script:liveSummaryNote)"
         $lines += ''
@@ -3809,7 +3805,6 @@ try {
         Copy-Item -LiteralPath $jestSrc -Destination $script:jestHelper -Force
     }
 
-    $paused = $false
     $exclude = @()
     $maxReleases = 0
 
@@ -3818,7 +3813,6 @@ try {
         if (-not [string]::IsNullOrWhiteSpace($raw)) {
             try {
                 $cfg = $raw | ConvertFrom-Json
-                if ($cfg.PSObject.Properties['paused'])        { $paused = [bool]$cfg.paused }
                 if ($cfg.PSObject.Properties['exclude'])       { $exclude = @($cfg.exclude) }
                 if ($cfg.PSObject.Properties['excludePatterns']) { $script:excludePatterns = @($cfg.excludePatterns) }
                 if ($cfg.PSObject.Properties['excludePRs'])    { $script:excludePRs = @($cfg.excludePRs) }
@@ -3970,17 +3964,6 @@ try {
     # gets a short root while Vite resolves files to long paths, which makes path.relative() produce
     # "..\..\..\Ayushi.Gupta\..." and breaks the HTML asset name. Normalize to the long path.
     try { $script:mergeWtRoot = [System.IO.Path]::GetFullPath($script:mergeWtRoot) } catch { }
-
-    if ($paused) {
-        Write-Host "cascade-merge:paused=true"
-        Write-Host "::notice::cascade-merge is paused via config/cascade-merge.json"
-        if ($script:stepSummary) {
-            Add-Content -LiteralPath $script:stepSummary -Value "## Cascade merge`n`nPaused via config/cascade-merge.json - nothing was changed." -Encoding utf8
-        }
-        $script:liveSummaryStatus = 'paused'
-        Write-LiveSyncSummary
-        exit 0
-    }
 
     if ($script:skipPush) {
         $commentNote = if ($script:skipComments) { 'pushes and comments skipped' } else { 'push skipped, comments run' }
@@ -4957,7 +4940,6 @@ try {
     }
 
     Write-Log -Label 'summary' -Object @{
-        paused      = $paused
         updated     = @($script:state.updated)
         skipped     = @($script:state.skipped)
         conflicts   = @($script:state.conflicts)

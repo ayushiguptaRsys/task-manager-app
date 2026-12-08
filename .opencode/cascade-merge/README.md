@@ -76,7 +76,7 @@ The agent never runs it again by itself after it ends. If the 60-minute shell ti
 
 ### 3.2 Don't change the settings
 
-The agent doesn't change `.opencode/cascade-merge/config/cascade-merge.json` unless you clearly ask for that exact change. Only a person turns `paused` or `email` on or off. These settings decide whether real branches change and whether real people get emails.
+The agent doesn't change `.opencode/cascade-merge/config/cascade-merge.json` unless you clearly ask for that exact change. Only a person turns `email` on or off. These settings decide whether real branches change and whether real people get emails.
 
 ---
 
@@ -264,7 +264,6 @@ The branch stays as it was. Its child branches are skipped. All other branches c
 The tool stops right away, and changes nothing, when:
 
 - it can't get the list of PRs,
-- the `paused` setting is `true`,
 - an earlier run is still working (code `3`). The tool allows only one run at a time.
 
 ### 9.3 Time limits
@@ -388,7 +387,6 @@ All settings are in `.opencode/cascade-merge/config/cascade-merge.json`. Only a 
 
 | Setting               | Value in this repo        | What it does                                                                                                                 |
 | --------------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `paused`              | `false`                   | `true` = the tool doesn't run at all.                                                                                        |
 | `skipPush`            | `false`                   | `true` = merge and test, but don't push.                                                                                     |
 | `skipComments`        | `true`                    | `true` = don't write comments on PRs.                                                                                        |
 | `mainBranch`          | `main`                    | The name of the main branch.                                                                                                 |

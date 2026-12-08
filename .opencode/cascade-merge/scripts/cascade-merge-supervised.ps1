@@ -6,7 +6,7 @@
 .DESCRIPTION
   What is retried:   an abnormal end (crash, hard kill, unexpected error, network failure at start-up).
   What is NOT retried (a person needs to look, retrying cannot help):
-    exit 0   finished OK (or sync paused)
+    exit 0   finished OK
     exit 7   finished, but one or more branches failed (conflict skipped, tests failed, push rejected)
     exit 3   another cascade-merge run is already active
     Ctrl+C   a person stopped it on purpose

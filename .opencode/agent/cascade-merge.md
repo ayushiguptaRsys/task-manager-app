@@ -27,12 +27,6 @@ When you run the command:
 
 ## When the command ends
 
-### Check whether the run was paused
-
-First, look for the line `cascade-merge:paused=true` in the output. A paused run looks like a successful one, so check this before anything else.
-
-If the line is there, tell the user exactly: "cascade-merge is paused in the config. Nothing was changed." Then stop.
-
 ### Report the result
 
 Find out how the run ended by looking for the lines below in the output. Check them in this order and use the first one that matches, because a run with failed branches also prints `cascade-merge:complete`. Tell the user what happened, then do what the list says.
@@ -67,7 +61,6 @@ Tell the user that the run may still be in progress and that progress is saved. 
 ## Hard rules
 
 - **Config file:** Don't change `.opencode/cascade-merge/config/cascade-merge.json` unless the user asks for that exact change. Its settings decide whether real branches change and whether real people get emails.
-  - **`paused`:** Never change it yourself. Tell the user which setting to change.
   - **`email`:** Never turn it on or off, change its recipients, or invent an address.
 - **State folder:** Never delete `.opencode/cascade-merge/state/`. It holds saved progress and the location of the user's stashed uncommitted changes. To start over, use "run cascade-merge fresh".
 - **Git:** Never push to `main`, force-push, or open PRs.
