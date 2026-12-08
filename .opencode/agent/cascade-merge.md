@@ -27,23 +27,36 @@ When you run the command:
 
 ## When the command ends
 
-### Check whether the tool is paused
+### Check whether the run was paused
 
-Before you look at the exit code, check the output for `cascade-merge:paused=true`. If it's there, the tool is paused in the config and the exit code `0` doesn't mean a sync happened. Tell the user "cascade-merge is paused in the config. Nothing was changed." Then stop.
+First, look for the line `cascade-merge:paused=true` in the output. A paused run looks like a successful one, so check this before anything else.
 
-### Report the exit code
+If the line is there, tell the user exactly: "cascade-merge is paused in the config. Nothing was changed." Then stop.
 
-Tell the user the exit code and what it means. Don't run the command again on your own. The supervisor already retries crashes up to 3 times, and branches that failed will fail again for the same reason.
+### Report the result
 
-- **`0`:** Every branch was updated or was already up to date. Summarize the branches that were pushed and the branches that were skipped.
-- **`7`:** The run finished, but some branches failed. List each failed branch with its reason: conflict, test failure, or rejected push. For conflicts, point the user to the conflict log.
-- **`3`:** Another run is already in progress, so nothing was changed. Tell the user and stop.
-- **`-1073741510`:** Someone stopped the run with Ctrl+C, so it was not retried. Tell the user that progress is saved and they can say "resume cascade-merge" later.
-- **`1` or any other code:** The tool crashed, even after retrying. Show the last error lines from the output and stop.
+Find out how the run ended by looking for the lines below in the output. Check them in this order and use the first one that matches, because a run with failed branches also prints `cascade-merge:complete`. Tell the user what happened, then do what the list says.
 
-### If the timeout runs out
+Never run the command again on your own, whatever the result is:
 
-The run may still be in progress. Don't start it again, and don't stop any process. Tell the user that progress is saved and they can say "resume cascade-merge" later.
+- Crashes were already retried. The supervisor restarts a crashed run up to 3 times before it gives up.
+- Failed branches fail again for the same reason until someone fixes the conflict, the test, or the push problem.
+
+Results:
+
+1. **Another run is already active.** The output contains `cascade-merge:fatal=already-running`. Nothing was changed. Tell the user to wait for the other run to finish, then stop.
+2. **Stopped with Ctrl+C.** The output contains `stopped with Ctrl+C`. Someone stopped the run on purpose, so the supervisor didn't retry it. The user's branch and uncommitted changes were given back, and progress is saved. Tell the user they can say "resume cascade-merge" to continue.
+3. **Crashed.** The output contains `gave up after`. The run still failed after the supervisor's retries. Show the user the last error lines from the output (lines that start with `::error::`) and stop. Progress is saved, so once the cause is fixed the user can say "resume cascade-merge".
+4. **Finished, but some branches failed.** The output contains `finished, but some branches failed`. The other branches were still synced. List each failed branch and its reason: merge conflict, failed tests, or rejected push. For each conflict, give the path of the conflict log. The output prints it on a line that starts with `cascade-merge:conflict-log=`.
+5. **Finished successfully.** The output contains `cascade-merge:complete` and none of the lines above. Every branch was pushed or was already up to date. List the branches that were pushed and the branches that were skipped. If there were no in-progress release branches, tell the user there was nothing to sync.
+
+If none of these lines is in the output, treat the run as crashed (result 3).
+
+### If the shell timeout runs out
+
+If the 60-minute timeout runs out before the command finishes, the run may still be going. Don't start it again and don't stop any process. A second run would only stop at once, because another run is still active.
+
+Tell the user that the run may still be in progress and that progress is saved. They can follow it in `.opencode/cascade-merge/cascade-merge-live-summary.md`, or say "resume cascade-merge" later.
 
 ### Files to use in your summary
 
