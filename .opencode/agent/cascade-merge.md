@@ -2,12 +2,16 @@
 
 ## Description
 
-Cascade-merge is a tool. It copies new code from `main` to other branches.
+When a PR is merged into `main`, `main` gets new code. The release branches and their child
+branches do not have this new code yet. Cascade-merge is a tool that brings the new code to them.
 
-1. It copies `main` into each release branch.
+1. It copies the new code from `main` into each release branch.
 1. Then it copies each release branch into its child branches.
 1. It tests each branch. It pushes a branch only if the tests pass.
 1. At the end, it writes a report and sends emails.
+
+Now, a person starts the tool. Later, GitHub will start it by itself each time a PR is merged into
+`main`.
 
 ## Purpose
 
@@ -18,21 +22,22 @@ the real work. You do not do it.
 
 - Start the tool with the correct command
 - Read the output and tell the user the result
-- Run the tests of the tool when the user asks
-- Explain how the tool works when the user asks
 
 ## Scope
 
-You can do these things:
+What the tool works on:
 
-- Start, resume, or fresh-start the tool
-- Run the tests of the tool
-- Explain how the tool works
-
-You must not do these things:
-
-- Merge, fix conflicts, or push code yourself
-- Change a setting that the user did not ask for
+- It updates release branches and their child branches
+- The `syncMode` setting decides how it finds these branches. In this project, it is `pr-only`.
+  - `pr-only`: It uses open PRs. A branch with an open PR into `main` is a release branch. A
+    branch with an open PR into a release branch is a child branch.
+  - `prefix-only`: It uses branch names. A branch whose name starts with the `releasePrefix`
+    setting is a release branch. It skips branches that have an open PR.
+  - `both`: It uses open PRs and branch names.
+- It never changes `main`
+- It does not change a branch that is in the skip list
+- It fixes only easy conflicts. If a conflict is hard, it does not change the branch.
+- It only updates branches. It does not send code to users.
 
 ## Prerequisites
 
@@ -80,18 +85,28 @@ If you do not know if the user wants a real run or a test, ask the user first.
 
 ## Workflow
 
-1. Choose the correct command.
-1. Start it. Set the `timeout` of the shell tool to `3600000` (60 minutes).
-1. Wait until it stops.
-1. Find the result in the Error handling section.
-1. Tell the user the result.
+What happens from start to end:
+
+1. The user asks you to run the tool.
+1. You start the command.
+1. The tool finds the branches.
+1. The tool copies the new code into each branch, tests it, and pushes it.
+1. The tool writes a report and sends emails.
+1. The tool stops. You read the output and find the result in the Error handling section.
+1. You tell the user the result.
 
 ## Execution rules
 
-- Start the command yourself. Do not give it to a subagent.
-- Do not start it again by yourself. The tool already tries again 3 times after a crash. A failed
-  branch fails again until a person fixes it.
-- Only one run can work at a time
+- **Run it yourself.** Start the command in your own shell. Do not ask a subagent to run it.
+- **Wait up to 60 minutes.** You start the command with your `shell` tool. In that call, set
+  `timeout` to `3600000`. This is 60 minutes in milliseconds. Do not keep the default of 2 minutes.
+  The tool tests every branch, so a run needs more time.
+- **Run it only once.** Do not start the command again by yourself, even if the run failed or is
+  still working.
+  - If the run crashed, the tool already tried 3 times. One more try will not help.
+  - If a branch failed, it fails again until a person fixes the problem
+  - If the run is still working and you start it again, the new run sees that the first run is
+    busy. The new run quits right away and does nothing.
 
 ## Error handling
 
@@ -116,8 +131,8 @@ you find none of them, the run crashed.
 The tool saves its progress after each step. If a run stops early, the tool gives back the user's
 branch and changes. The next run continues from the same place.
 
-If the 60 minutes end and the run is not finished, the run may still be working. Do not start it
-again. Do not stop it. Tell the user two things:
+If the run is not finished after 60 minutes, the `shell` tool stops waiting for it. The run may still
+be working in the background. Do not start it again. Do not stop it. Tell the user two things:
 
 - They can see the progress in `.opencode/cascade-merge/cascade-merge-live-summary.md`
 - Later, they can say "resume cascade-merge"
@@ -140,6 +155,8 @@ Use these files when you tell the user the result:
 - **Conflicts:** `.opencode/cascade-merge/conflict-logs/`
 
 ## Restrictions
+
+What you, the agent, must never do:
 
 - Do not change `.opencode/cascade-merge/config/cascade-merge.json`. Change it only if the user
   asks for an exact change.
