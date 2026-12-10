@@ -153,10 +153,8 @@ function New-TestEnv {
   "skipPush": false,
   "skipComments": true,
     "mainBranch": "main",
-  "allowBranchRelation": true,
   "targets": $TargetsJson,
-  "reportEnabled": false,
-  "sessionReportFile": ""
+  "reportEnabled": false
 }
 "@
     Write-File (Join-Path $r 'app.txt') "app v1`n"
@@ -433,11 +431,9 @@ $Scenarios['prefix-branch-without-pr-is-synced'] = {
   "skipComments": true,
   "mainBranch": "main",
   "releasePrefix": "Release-*",
-  "allowBranchRelation": true,
   "syncMode": "both",
   "targets": [],
-  "reportEnabled": false,
-  "sessionReportFile": ""
+  "reportEnabled": false
 }
 "@
     Invoke-G $r @('add', '-A') | Out-Null
@@ -476,11 +472,9 @@ $Scenarios['prefix-branch-without-pr-ignored-in-pr-only-mode'] = {
   "skipComments": true,
   "mainBranch": "main",
   "releasePrefix": "Release-*",
-  "allowBranchRelation": true,
   "syncMode": "pr-only",
   "targets": [],
-  "reportEnabled": false,
-  "sessionReportFile": ""
+  "reportEnabled": false
 }
 "@
     Invoke-G $r @('add', '-A') | Out-Null
@@ -506,12 +500,10 @@ $Scenarios['exclude-config-wildcard-skips-branch'] = {
   "skipPush": false,
   "skipComments": true,
   "mainBranch": "main",
-  "allowBranchRelation": true,
   "exclude": ["Release_A"],
   "excludePatterns": ["B*"],
   "targets": [ { "release": "Release_A", "children": ["A1", "A2"] }, { "release": "Release_B", "children": ["B1"] } ],
-  "reportEnabled": false,
-  "sessionReportFile": ""
+  "reportEnabled": false
 }
 "@
     $run = Invoke-Sync $e
@@ -534,11 +526,9 @@ $Scenarios['exclude-config-prs-skips-branch'] = {
   "skipPush": false,
   "skipComments": true,
   "mainBranch": "main",
-  "allowBranchRelation": true,
   "excludePRs": [123, "not-a-number", 456],
   "targets": [ { "release": "Release_A", "children": ["A1", "A2"] }, { "release": "Release_B", "children": ["B1"] } ],
-  "reportEnabled": false,
-  "sessionReportFile": ""
+  "reportEnabled": false
 }
 "@
     $run = Invoke-Sync $e
@@ -556,12 +546,10 @@ $Scenarios['date-wise-report-folders'] = {
   "skipPush": false,
   "skipComments": true,
   "mainBranch": "main",
-  "allowBranchRelation": true,
   "targets": [ { "release": "Release_A", "children": ["A1"] } ],
   "reportEnabled": true,
   "reportFile": "cascade-merge-report.md",
-  "reportDateWise": true,
-  "sessionReportFile": ""
+  "reportDateWise": true
 }
 "@
     $run = Invoke-Sync $e

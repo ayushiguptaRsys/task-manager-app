@@ -45,7 +45,6 @@ $script:exclude          = @()
 $script:excludePatterns  = @()
 $script:excludePRs       = @()
 $script:targets          = @()
-$script:allowBranchRelation = $true
 $script:syncMode         = 'pr-only'  # 'pr-only', 'prefix-only', 'both'
 # Conflict email (optional). Disabled unless the config enables it and smtpHost/from are set.
 $script:emailEnabled          = $false
@@ -69,10 +68,10 @@ $script:emailSendSummaryReport = $true
 $script:summaryRecipients      = New-Object System.Collections.Generic.List[string]
 $script:branchAuthors          = @{}
 $script:lastReportPath         = $null
+$script:emailsSent             = 0
+$script:emailsFailed           = 0
 $script:lastTestOutput   = $null
-$script:wsDir         = Join-Path $env:TEMP 'cascade-merge-store'
 $script:npmRoot       = Join-Path $env:TEMP 'cascade-merge-npm'
-$script:useIsolatedClone = $false
 $script:usingLocalRepo = $false
 $script:localRepoRoot  = $null
 $script:originalHead   = $null
@@ -84,7 +83,6 @@ $script:reportEnabled = $true
     $script:reportTitle   = 'Cascade Merge Report'
     $script:reportHistory = 20
     $script:reportFile    = $null
-    $script:sessionReportFile = 'cascade-merge-session-report.md'
     $script:reportDateWise = $false
 $script:liveSummaryFile   = 'cascade-merge-live-summary.md'
 $script:conflictLogPath   = $null
@@ -105,8 +103,6 @@ $script:state = @{
     errorDetails       = [System.Collections.ArrayList]@()
     testedNotPushed    = [System.Collections.ArrayList]@()
     commentFails       = [System.Collections.ArrayList]@()
-    wrongBase          = [System.Collections.ArrayList]@()
-    nameWarnings       = [System.Collections.ArrayList]@()
     results            = [System.Collections.ArrayList]@()
 }
 $script:abortSync = $false
@@ -197,15 +193,6 @@ function Format-SummaryCodeList {
     return (@($Items) | ForEach-Object { '`' + $_.ToString() + '`' }) -join ', '
 }
 
-function Format-SummaryCodePair {
-    # Formats @{ branch; base } items as `branch` -> `base`, or "none".
-    param([array]$Items)
-    if ($null -eq $Items -or @($Items).Count -eq 0) {
-        return 'none'
-    }
-    return (@($Items) | ForEach-Object { '`' + $_.branch + '` -> `' + $_.base + '`' }) -join ', '
-}
-
 function Resolve-CascadeMergeFilePath {
     # Resolves a path relative to the cascade-merge home folder; rooted paths are returned unchanged.
     param([string]$Path)
@@ -243,9 +230,7 @@ function Get-SyncSummaryMarkdown {
         "- **Conflicts:** $(Format-SummaryCodeList @($script:state.conflicts))",
         "- **Tests failed:** $(Format-SummaryCodeList @($script:state.testFails))",
         "- **Push failed:** $(Format-SummaryCodeList @($script:state.pushFails))",
-        "- **Unexpected errors (branch skipped, others continued):** $(Format-SummaryCodeList @($script:state.errors))",
-        "- **PRs targeting $($script:mainBranch) instead of a $($script:releasePrefix):** $(Format-SummaryCodePair @($script:state.wrongBase))",
-        "- **$($script:releasePrefix)-like names not starting with '$($script:releasePrefix)':** $(Format-SummaryCodeList @($script:state.nameWarnings))"
+        "- **Unexpected errors (branch skipped, others continued):** $(Format-SummaryCodeList @($script:state.errors))"
     )
     if ($script:abortSync) {
         $lines += '- **Aborted:** user stopped the sync after a merge conflict. Later branches were not updated.'
@@ -1642,11 +1627,19 @@ function Ensure-LocalReportExcluded {
     # Initialize-Workspace call stashes them too. The restore then collides with the
     # report the script just wrote and the whole apply fails. .git/info/exclude is local
     # to .git and is never stashed, so the report files stay ignored throughout.
-    $names = @('recovery.json', 'recovery.json.tmp', 'run-state.json', 'run-state.json.tmp', 'run.lock', 'conflict-logs/', 'email-summary-*.md')
-    foreach ($p in @($script:reportFile, $script:sessionReportFile, $script:liveSummaryFile)) {
+    $names = @('recovery.json', 'recovery.json.tmp', 'run-state.json', 'run-state.json.tmp', 'run.lock', 'conflict-logs/', 'email-summary-*.md', 'cascade-merge-history.json', 'cascade-merge-history.json.tmp')
+    foreach ($p in @($script:reportFile, $script:liveSummaryFile)) {
         if ([string]::IsNullOrWhiteSpace($p)) { continue }
         $leaf = [System.IO.Path]::GetFileName($p)
         if (-not [string]::IsNullOrWhiteSpace($leaf) -and $names -notcontains $leaf) { $names += $leaf }
+    }
+    # Date-wise reports are named <base>-HH-mm-ss<ext>, so the plain report name above does not match them.
+    if (-not [string]::IsNullOrWhiteSpace($script:reportFile)) {
+        $reportLeaf = [System.IO.Path]::GetFileName($script:reportFile)
+        if (-not [string]::IsNullOrWhiteSpace($reportLeaf)) {
+            $datedPattern = [System.IO.Path]::GetFileNameWithoutExtension($reportLeaf) + '-*' + [System.IO.Path]::GetExtension($reportLeaf)
+            if ($names -notcontains $datedPattern) { $names += $datedPattern }
+        }
     }
     if ($names.Count -eq 0) { return }
     $gitItem = Get-Item -LiteralPath (Join-Path $RepoDir '.git') -Force -ErrorAction SilentlyContinue
@@ -1665,66 +1658,42 @@ function Ensure-LocalReportExcluded {
 }
 
 function Initialize-Workspace {
-    # Prepares the repo to work in (the local repo after stashing uncommitted changes, or an isolated clone) and outputs its path.
-    if (-not $script:useIsolatedClone) {
-        $workDir = (& git rev-parse --show-toplevel 2>$null | Select-Object -First 1)
-        if ([string]::IsNullOrWhiteSpace($workDir)) {
-            throw 'Could not resolve local git root. Set config workspace to an isolated clone path, or run from the repo.'
-        }
-        $workDir = $workDir.Trim()
-        $script:usingLocalRepo = $true
-        $script:localRepoRoot = $workDir
-        $head = (Invoke-Git -ArgList @('rev-parse', '--abbrev-ref', 'HEAD') -Dir $workDir | Select-Object -First 1)
-        if ([string]$head -eq 'HEAD') {
-            $head = (Invoke-Git -ArgList @('rev-parse', 'HEAD') -Dir $workDir | Select-Object -First 1)
-        }
-        $script:originalHead = [string]$head
-        Ensure-LocalReportExcluded -RepoDir $workDir
-        $stashOut = Invoke-Git -ArgList @('stash', 'push', '-u', '-m', 'cascade-merge auto-stash') -Dir $workDir -MustSucceed $false
-        # Initialize-Workspace can run more than once (e.g. discovery then apply). Only ever
-        # set didStash to $true, never back to $false, otherwise the second call sees a clean
-        # tree and overwrites the flag, so Restore-LocalWorkspace never pops the first stash
-        # and the person's uncommitted changes stay stranded in the stash list.
-        $stashedNow = ($LASTEXITCODE -eq 0) -and ("$stashOut" -notmatch 'No local changes to save')
-        if ($stashedNow) {
-            $script:didStash = $true
-            # Pin the exact stash this script created, so the restore below pops our own
-            # stash and not whatever else happens to be on top of the stash list.
-            # Only the FIRST stash of a run counts: a later Initialize-Workspace call must
-            # not overwrite the ref, or the restore applies the wrong stash.
-            if ([string]::IsNullOrWhiteSpace($script:autoStashRef)) {
-                $script:autoStashRef = [string]((Invoke-Git -ArgList @('rev-parse', '--verify', 'refs/stash') -Dir $workDir -MustSucceed $false) | Select-Object -First 1)
-            }
-        }
-        # Persist how to undo this on disk (first call of a run, or whenever a new stash was made),
-        # so a killed run can be recovered at the start of the next one.
-        if ($stashedNow -or -not (Test-Path -LiteralPath (Get-RecoveryFilePath))) {
-            Save-RecoveryState -RepoDir $workDir
-        }
-        Write-Host "cascade-merge:workspace=local $workDir (restore $($script:originalHead); stash=$($script:didStash))"
-        Invoke-GitFetch -Dir $workDir
-        $null = Invoke-Git -ArgList @('worktree', 'prune') -Dir $workDir -MustSucceed $false
-        $script:syncRepoDir = $workDir
-        Write-Output $workDir
-        return
+    # Prepares the local repo to work in (after stashing uncommitted changes) and outputs its path.
+    $workDir = (& git rev-parse --show-toplevel 2>$null | Select-Object -First 1)
+    if ([string]::IsNullOrWhiteSpace($workDir)) {
+        throw 'Could not resolve local git root. Run cascade-merge from inside the git repository.'
     }
-
-    $workDir = $script:wsDir
-    if (-not (Test-Path -LiteralPath (Join-Path $workDir '.git'))) {
-        if (Test-Path -LiteralPath $workDir) {
-            Remove-Item -LiteralPath $workDir -Recurse -Force
-        }
-        New-Item -ItemType Directory -Force -Path $workDir | Out-Null
-        Write-Host "cascade-merge:workspace=creating ($workDir)"
-        $cloneOut = & git clone --no-tags --quiet "https://github.com/$($script:repoFullName).git" $workDir 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error::clone failed: $($cloneOut -join ' | ')"
-            throw 'Clone failed'
+    $workDir = $workDir.Trim()
+    $script:usingLocalRepo = $true
+    $script:localRepoRoot = $workDir
+    $head = (Invoke-Git -ArgList @('rev-parse', '--abbrev-ref', 'HEAD') -Dir $workDir | Select-Object -First 1)
+    if ([string]$head -eq 'HEAD') {
+        $head = (Invoke-Git -ArgList @('rev-parse', 'HEAD') -Dir $workDir | Select-Object -First 1)
+    }
+    $script:originalHead = [string]$head
+    Ensure-LocalReportExcluded -RepoDir $workDir
+    $stashOut = Invoke-Git -ArgList @('stash', 'push', '-u', '-m', 'cascade-merge auto-stash') -Dir $workDir -MustSucceed $false
+    # Initialize-Workspace can run more than once (e.g. discovery then apply). Only ever
+    # set didStash to $true, never back to $false, otherwise the second call sees a clean
+    # tree and overwrites the flag, so Restore-LocalWorkspace never pops the first stash
+    # and the person's uncommitted changes stay stranded in the stash list.
+    $stashedNow = ($LASTEXITCODE -eq 0) -and ("$stashOut" -notmatch 'No local changes to save')
+    if ($stashedNow) {
+        $script:didStash = $true
+        # Pin the exact stash this script created, so the restore below pops our own
+        # stash and not whatever else happens to be on top of the stash list.
+        # Only the FIRST stash of a run counts: a later Initialize-Workspace call must
+        # not overwrite the ref, or the restore applies the wrong stash.
+        if ([string]::IsNullOrWhiteSpace($script:autoStashRef)) {
+            $script:autoStashRef = [string]((Invoke-Git -ArgList @('rev-parse', '--verify', 'refs/stash') -Dir $workDir -MustSucceed $false) | Select-Object -First 1)
         }
     }
-    else {
-        Write-Host "cascade-merge:workspace=reusing ($workDir)"
+    # Persist how to undo this on disk (first call of a run, or whenever a new stash was made),
+    # so a killed run can be recovered at the start of the next one.
+    if ($stashedNow -or -not (Test-Path -LiteralPath (Get-RecoveryFilePath))) {
+        Save-RecoveryState -RepoDir $workDir
     }
+    Write-Host "cascade-merge:workspace=local $workDir (restore $($script:originalHead); stash=$($script:didStash))"
     Invoke-GitFetch -Dir $workDir
     $null = Invoke-Git -ArgList @('worktree', 'prune') -Dir $workDir -MustSucceed $false
     $script:syncRepoDir = $workDir
@@ -1837,22 +1806,9 @@ function Resolve-FlatTargetPlan {
     }
 
     # top-level branches (no listed ancestor) are releases.
-    # In branch-name mode (allowBranchRelation=false), a top-level branch is only
-    # a release when its name starts with releasePrefix; anything else is skipped
-    # with a name warning. In PR-graph mode, names are ignored.
     foreach ($b in $available) {
         $anc = @($available | Where-Object { $_ -ne $b -and $isAncestor.ContainsKey("$_|$b") })
         if ($anc.Count -eq 0) {
-            $nameOk = $script:allowBranchRelation -or
-                ([string]::IsNullOrWhiteSpace($script:releasePrefix) -or $b.StartsWith($script:releasePrefix, [System.StringComparison]::Ordinal))
-            if (-not $nameOk) {
-                Write-Log -Label 'skip' -Object @{ branch = $b; reason = 'flat-top-level-without-release-prefix' }
-                Write-Log -Label 'name-warning' -Object @{ branch = $b }
-                [void]$script:state.nameWarnings.Add($b)
-                [void]$script:state.skipped.Add($b)
-                Add-BranchResult -Branch $b -Source 'config' -Action 'skip' -Reason 'top-level flat target does not start with releasePrefix'
-                continue
-            }
             $null = $releaseList.Add($b)
         }
     }
@@ -2780,6 +2736,7 @@ function Send-ConflictEmail {
     catch {
         Write-Host "::warning::conflict email failed for $Branch`: $($_.Exception.Message)"
         Write-Log -Label 'email-failed' -Object @{ kind = 'conflict'; branch = $Branch; source = $Source; to = $to; cc = $cc; error = $_.Exception.Message }
+        $script:emailsFailed++
         return
     }
     if (-not $sent) {
@@ -2789,6 +2746,7 @@ function Send-ConflictEmail {
     }
     $ccText = if (@($cc).Count -gt 0) { " (cc: $(@($cc) -join ', '))" } else { '' }
     Write-Host "cascade-merge:email=sent conflict $sentKey -> $to$ccText"
+    $script:emailsSent++
     Write-Log -Label 'email-sent' -Object @{ kind = 'conflict'; branch = $Branch; source = $Source; to = $to; cc = $cc; attachments = @($attachments) }
     try { Set-NodeState -Branch $Branch -Fields @{ emailSentFor = $sentKey; emailSentTo = $to } }
     catch { Write-Host "::warning::could not record conflict email state for $Branch`: $($_.Exception.Message)" }
@@ -2889,6 +2847,7 @@ function Send-SummaryEmail {
     catch {
         Write-Host "::warning::summary email failed: $($_.Exception.Message)"
         Write-Log -Label 'email-failed' -Object @{ kind = 'summary'; runId = $script:runId; to = @($recipients); cc = $ccRecipients; error = $_.Exception.Message }
+        $script:emailsFailed++
         return
     }
     if (-not $sent) {
@@ -2898,6 +2857,7 @@ function Send-SummaryEmail {
     }
     $ccText = if (@($ccRecipients).Count -gt 0) { " (cc: $(@($ccRecipients) -join ', '))" } else { '' }
     Write-Host "cascade-merge:email=sent summary -> $(@($recipients) -join ', ')$ccText"
+    $script:emailsSent++
     Write-Log -Label 'email-sent' -Object @{ kind = 'summary'; runId = $script:runId; to = @($recipients); cc = $ccRecipients; attachments = @($attachments) }
     try {
         if ($script:runState) {
@@ -3818,7 +3778,6 @@ try {
                 if ($cfg.PSObject.Properties['excludePRs'])    { $script:excludePRs = @($cfg.excludePRs) }
              if ($cfg.PSObject.Properties['skipPrefixes'])  { $script:skipPrefixes = @($cfg.skipPrefixes) }
                 if ($cfg.PSObject.Properties['targets'])       { $script:targets = @($cfg.targets) }
-                if ($cfg.PSObject.Properties['allowBranchRelation']) { $script:allowBranchRelation = [bool]$cfg.allowBranchRelation }
                 if ($cfg.PSObject.Properties['syncMode'])      { $script:syncMode = [string]$cfg.syncMode }
                 if ($cfg.PSObject.Properties['testCommand'])   { if ($cfg.testCommand) { $script:testCmd = [string]$cfg.testCommand } }
                 if ($cfg.PSObject.Properties['useTestCommand']) { $script:useTestCommand = [bool]$cfg.useTestCommand }
@@ -3883,23 +3842,10 @@ try {
                 if ($cfg.PSObject.Properties['reportHistory']) { $script:reportHistory = [int]$cfg.reportHistory }
                 if ($cfg.PSObject.Properties['reportFile'])    { if ($cfg.reportFile) { $script:reportFile = [string]$cfg.reportFile } }
                 if ($cfg.PSObject.Properties['reportDateWise']) { $script:reportDateWise = [bool]$cfg.reportDateWise }
-                if ($cfg.PSObject.Properties['sessionReportFile']) {
-                    # null or empty string disables the append-only session report
-                    if ($cfg.sessionReportFile) { $script:sessionReportFile = [string]$cfg.sessionReportFile }
-                    else { $script:sessionReportFile = $null }
-                }
                 if ($cfg.PSObject.Properties['liveSummaryFile']) {
                     if ($cfg.liveSummaryFile) { $script:liveSummaryFile = [string]$cfg.liveSummaryFile }
                     else { $script:liveSummaryFile = $null }
                 }
-                if ($cfg.PSObject.Properties['workspace']) {
-                    $ws = [string]$cfg.workspace
-                    if (-not [string]::IsNullOrWhiteSpace($ws) -and $ws -ne 'null') {
-                        $script:wsDir = $ws
-                        $script:useIsolatedClone = $true
-                    }
-                }
-                if ($cfg.PSObject.Properties['nodeModulesCache']) { if ($cfg.nodeModulesCache) { $script:npmRoot = [string]$cfg.nodeModulesCache } }
                 if ($cfg.PSObject.Properties['testTimeoutMinutes'])  { if ([double]$cfg.testTimeoutMinutes -gt 0)  { $script:testTimeoutSec  = [int]([double]$cfg.testTimeoutMinutes * 60) } }
                 if ($cfg.PSObject.Properties['testParallel']) { $script:testParallel = [int]$cfg.testParallel }
                 if ($cfg.PSObject.Properties['mergeTimeoutMinutes']) { if ([double]$cfg.mergeTimeoutMinutes -gt 0) { $script:mergeTimeoutSec = [int]([double]$cfg.mergeTimeoutMinutes * 60) } }
@@ -3953,12 +3899,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($script:mainBranch)) {
         throw 'Could not determine "mainBranch". Set it in config/cascade-merge.json or make origin/HEAD resolvable so it can be auto-detected.'
     }
-    if (-not $script:allowBranchRelation -and [string]::IsNullOrWhiteSpace($script:releasePrefix)) {
-        throw 'config/cascade-merge.json: "releasePrefix" is required when allowBranchRelation=false (branch-name based discovery).'
-    }
-
     try { $script:npmRoot = [System.IO.Path]::GetFullPath($script:npmRoot) } catch { }
-    try { $script:wsDir = [System.IO.Path]::GetFullPath($script:wsDir) } catch { }
     try { $script:buildRoot = [System.IO.Path]::GetFullPath($script:buildRoot) } catch { }
     # %TEMP% is often the 8.3 short path (C:\Users\AYUSHI~1.GUP\...). A worktree created from it
     # gets a short root while Vite resolves files to long paths, which makes path.relative() produce
@@ -4009,57 +3950,68 @@ try {
         return $null
     }
 
-    function Update-SessionReport {
-        param([string]$RunId, [string]$RunMarkdown)
+    function Add-RunHistory {
+        # Appends one entry for this run to reports/cascade-merge-history.json. The file keeps every run.
+        param([string]$Status)
+        $historyPath = Join-Path $script:homeRoot 'reports\cascade-merge-history.json'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $historyPath) | Out-Null
 
-        # Append-only history: every run (success, failure, crash)
-        # is recorded in one local file. Disabled when sessionReportFile is empty.
-        if ([string]::IsNullOrWhiteSpace($script:sessionReportFile)) { return }
-        $path = $script:sessionReportFile
-        if (-not [System.IO.Path]::IsPathRooted($path)) {
-            $path = Join-Path $script:homeRoot $path
-        }
-        # Same guard as the tracked report: checkout of a branch without
-        # .opencode can remove the directory from the working tree.
-        $dir = Split-Path -Parent $path
-        if (-not [string]::IsNullOrWhiteSpace($dir)) {
-            New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        }
-        $block = @('<!-- session-run -->', $RunId, '', $RunMarkdown) -join "`n"
-        if (Test-Path -LiteralPath $path) {
-            $existing = Get-Content -LiteralPath $path -Raw
-            if (-not [string]::IsNullOrWhiteSpace($existing)) {
-                Set-Content -LiteralPath $path -Value ($existing.TrimEnd() + "`n`n" + $block) -Encoding utf8
-                Write-Host "cascade-merge:session-report=appended ($path)"
-                return
+        $entries = New-Object System.Collections.Generic.List[object]
+        if (Test-Path -LiteralPath $historyPath) {
+            try {
+                $raw = Get-Content -LiteralPath $historyPath -Raw
+                if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                    $parsed = ConvertFrom-Json -InputObject $raw
+                    foreach ($e in $parsed) { $entries.Add($e) }
+                }
+            }
+            catch {
+                $backup = "$historyPath.unreadable-$((Get-Date).ToString('yyyyMMddHHmmss'))"
+                Move-Item -LiteralPath $historyPath -Destination $backup -Force
+                Write-Host "::warning::run history was unreadable; kept it as $backup and started a new file"
             }
         }
-        $header = @(
-            '# Cascade Merge Session Report',
-            '',
-            'Append-only history: every cascade-merge run is recorded here',
-            '(merged/pushed, conflicts, test failures, push failures, crashes).',
-            ''
-        ) -join "`n"
-        Set-Content -LiteralPath $path -Value ($header + "`n" + $block) -Encoding utf8
-        Write-Host "cascade-merge:session-report=created ($path)"
+
+        $report = $null
+        if ($script:lastReportPath) {
+            $report = $script:lastReportPath
+            if ($report.StartsWith($script:homeRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $report = $report.Substring($script:homeRoot.Length).TrimStart('\', '/') -replace '\\', '/'
+            }
+        }
+
+        $entries.Add([ordered]@{
+            runId           = $script:runId
+            finishedAt      = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            status          = $Status
+            mainBranch      = $script:mainBranch
+            mainCommit      = $script:mainSha
+            pushed          = @($script:state.updated)
+            skipped         = @($script:state.skipped)
+            skippedChildren = @($script:state.skippedChildren)
+            conflicts       = @($script:state.conflictDetails | ForEach-Object { [ordered]@{ branch = $_.branch; source = $_.source; files = @($_.files) } })
+            testsFailed     = @($script:state.testFails)
+            pushFailed      = @($script:state.pushFails)
+            errors          = @($script:state.errors)
+            results         = @($script:state.results | ForEach-Object { [ordered]@{ branch = $_.branch; source = $_.source; action = $_.action; reason = $_.reason } })
+            emails          = [ordered]@{ sent = $script:emailsSent; failed = $script:emailsFailed }
+            report          = $report
+        })
+
+        $tmp = "$historyPath.tmp"
+        ConvertTo-Json -InputObject @($entries.ToArray()) -Depth 6 | Set-Content -LiteralPath $tmp -Encoding utf8
+        Move-Item -LiteralPath $tmp -Destination $historyPath -Force
+        Write-Host "cascade-merge:history=$historyPath"
     }
 
     function Update-StepReport {
-        # Writes this run's report: session history, a date-wise or local report file, and the GitHub report issue.
+        # Writes this run's report: a date-wise or local report file, or the GitHub report issue.
         if (-not $script:reportEnabled) {
             Write-Host "cascade-merge:report=disabled"
             return
         }
 
         $runId = Get-ReportRunId
-
-        try {
-            Update-SessionReport -RunId $runId -RunMarkdown (($summaryMarkdown) -join "`n")
-        }
-        catch {
-            Write-Host "::warning::could not update session report: $($_.Exception.Message)"
-        }
 
         if ($script:reportFile) {
             if (-not [System.IO.Path]::IsPathRooted($script:reportFile)) {
@@ -4192,7 +4144,7 @@ try {
     }
     # Keep helper functions consistent with the normalized mode used for discovery.
     $script:syncMode = $mode
-    Write-Host ("cascade-merge:syncMode={0}; releasePrefix={1}; allowBranchRelation={2}" -f $mode, $script:releasePrefix, $script:allowBranchRelation)
+    Write-Host ("cascade-merge:syncMode={0}; releasePrefix={1}" -f $mode, $script:releasePrefix)
 
     $offline = ([string]$env:CASCADE_MERGE_OFFLINE -match '^(1|true|yes)$')
     if ($offline) {
@@ -4293,11 +4245,8 @@ try {
                 $releasePrs += @{ Branch = $head; Number = $prNum; AuthorLogin = $authorLogin; CreatedAt = $pr.createdAt }
             }
             elseif ($head -ne $base) {
-                $isBaseNameOk = $script:allowBranchRelation -or (Test-ReleasePrefix -Name $base)
-                if ($isBaseNameOk) {
-                    if (-not $prChildren.ContainsKey($base)) { $prChildren[$base] = @() }
-                    $prChildren[$base] += @{ Branch = $head; Number = $prNum; AuthorLogin = $authorLogin; CreatedAt = $pr.createdAt }
-                }
+                if (-not $prChildren.ContainsKey($base)) { $prChildren[$base] = @() }
+                $prChildren[$base] += @{ Branch = $head; Number = $prNum; AuthorLogin = $authorLogin; CreatedAt = $pr.createdAt }
             }
         }
     }
@@ -4314,8 +4263,6 @@ try {
         }
     }
     else { $branchItems = Get-AllPages -Path 'branches'; $allBranches = @($branchItems | ForEach-Object { $_.name }) }
-
-    $releaseWord = [regex]::Escape((Get-ReleasePrefixBase))
 
     $prBasedReleases = @()
     $prefixBasedReleases = @()
@@ -4412,25 +4359,12 @@ try {
             @($prChildren.Keys | ForEach-Object { [string]$_ })
         ) | Select-Object -Unique
 
-        if ($script:allowBranchRelation) {
-            $prBasedReleases = @($allBranches | Where-Object {
-                ($_ -in $candidateParents) -and
-                ($_ -ne $script:mainBranch) -and
-                (-not (Test-SkipPrefix -Name $_)) -and
-                (-not (Test-BranchExcluded -BranchName $_))
-            })
-        }
-        else {
-            # When name-based relation checking is enabled, PR-related root candidates
-            # must also match releasePrefix. Prefix matching alone is never enough in pr-only.
-            $prBasedReleases = @($allBranches | Where-Object {
-                ($_ -in $candidateParents) -and
-                (Test-ReleasePrefix -Name $_) -and
-                ($_ -ne $script:mainBranch) -and
-                (-not (Test-SkipPrefix -Name $_)) -and
-                (-not (Test-BranchExcluded -BranchName $_))
-            })
-        }
+        $prBasedReleases = @($allBranches | Where-Object {
+            ($_ -in $candidateParents) -and
+            ($_ -ne $script:mainBranch) -and
+            (-not (Test-SkipPrefix -Name $_)) -and
+            (-not (Test-BranchExcluded -BranchName $_))
+        })
 
         # A candidate without its own open PR is only here because an open child PR targets it.
         # If that branch's own PR was closed or merged, it is finished work: do not sync it, nor
@@ -4515,35 +4449,11 @@ try {
         Write-Host "cascade-merge:ancestry-discovery=$($ancestryChildren.Count) parent(s) checked from git history"
     }
 
-    if (-not $script:allowBranchRelation) {
-        foreach ($br in $allBranches) {
-            if (($br -cmatch $releaseWord) -and (-not (Test-ReleasePrefix -Name $br)) -and (-not (Test-SkipPrefix -Name $br)) -and (-not (Test-BranchExcluded -BranchName $br))) {
-                [void]$script:state.nameWarnings.Add($br)
-           Write-Log -Label 'name-warning' -Object @{ branch = $br }
-            }
-        }
-    }
-
-    if ($mode -ne 'prefix-only' -and -not $script:allowBranchRelation) {
-        foreach ($pr in $allOpenPrs) {
-            if ($pr.isCrossRepository) { continue }
-            $head = [string]$pr.headRefName
-            $base = [string]$pr.baseRefName
-            if ($base -ne $script:mainBranch) { continue }
-            if (Test-ReleasePrefix -Name $head) { continue }
-            if (Test-SkipPrefix -Name $head) { continue }
-            [void]$script:state.wrongBase.Add(@{ branch = $head; base = $base })
-            Write-Log -Label 'wrong-base' -Object @{ branch = $head; base = $base }
-        }
-    }
-
     Write-Host 'cascade-merge:discovery=logging'
     Write-Log -Label 'discovery' -Object @{
         releases         = @($releases | ForEach-Object { "$_" })
         prChildren       = @($prChildren.Keys | ForEach-Object { "$_" })
         releaseToMain    = @($releasePrs | ForEach-Object { [string]$_.Branch })
-        wrongBase        = @($script:state.wrongBase | ForEach-Object { "$_" })
-        nameWarnings     = @($script:state.nameWarnings | ForEach-Object { "$_" })
         forkBranches     = @($forkBranches | ForEach-Object { "$_" })
         excluded         = @($exclude | ForEach-Object { "$_" })
     }
@@ -4654,6 +4564,12 @@ try {
         }
         catch {
             Write-Host "::warning::could not update tracked report: $($_.Exception.Message)"
+        }
+        try {
+            Add-RunHistory -Status 'nothing-to-merge'
+        }
+        catch {
+            Write-Host "::warning::could not update run history: $($_.Exception.Message)"
         }
         Write-Host "cascade-merge:complete"
         Restore-LocalWorkspace
@@ -4865,6 +4781,13 @@ try {
         Write-Log -Label 'email-failed' -Object @{ kind = 'summary'; error = $_.Exception.Message }
     }
 
+    try {
+        Add-RunHistory -Status $(if ($hasFailures) { 'failed' } else { 'complete' })
+    }
+    catch {
+        Write-Host "::warning::could not update run history: $($_.Exception.Message)"
+    }
+
     # Every branch has now been handled (pushed, skipped or failed): nothing is left to resume.
     Complete-RunState -RepoDir $workDir
 
@@ -4898,8 +4821,6 @@ try {
     Write-Host ('push failed:      {0}' -f (@($script:state.pushFails) -join ', '))
     Write-Host ('unexpected errors: {0}' -f (@($script:state.errors) -join ', '))
     Write-Host ('tested, not pushed: {0}' -f (@($script:state.testedNotPushed) -join ', '))
-    Write-Host ('wrong base:       {0}' -f (@($script:state.wrongBase | ForEach-Object { "$($_.branch) -> $($_.base)" }) -join ', '))
-    Write-Host ('name warnings:    {0}' -f (@($script:state.nameWarnings) -join ', '))
     Write-Host ('comments failed:  {0}' -f (@($script:state.commentFails) -join ', '))
 
     # --- failure details on the console --------------------------------------
@@ -4951,8 +4872,6 @@ try {
         errorDetails = @($script:state.errorDetails)
         pushFailDetails = @($script:state.pushFailDetails)
         testedNotPushed = @($script:state.testedNotPushed)
-        wrongBase   = @($script:state.wrongBase)
-        nameWarnings = @($script:state.nameWarnings)
     }
 
     if ($hasFailures) {
@@ -4996,6 +4915,12 @@ catch {
     }
     catch {
         Write-Host "::warning::could not send crash summary email: $($_.Exception.Message)"
+    }
+    try {
+        Add-RunHistory -Status 'crashed'
+    }
+    catch {
+        Write-Host "::warning::could not update run history: $($_.Exception.Message)"
     }
     exit 1
 }

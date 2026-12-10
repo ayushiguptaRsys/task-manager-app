@@ -391,7 +391,6 @@ All settings are in `.opencode/cascade-merge/config/cascade-merge.json`. Only a 
 | `skipComments`        | `true`                    | `true` = don't write comments on PRs.                                                                                        |
 | `mainBranch`          | `main`                    | The name of the main branch.                                                                                                 |
 | `releasePrefix`       | `Release-*`               | How release branch names start.                                                                                              |
-| `allowBranchRelation` | `true`                    | `true` = only PRs decide which branch is the parent. `false` = the release branch name must also start with `releasePrefix`. |
 | `syncMode`            | `pr-only`                 | How to find branches. See [section 6](#6-how-it-finds-branches).                                                             |
 | `skipPrefixes`        | `["Backup"]`              | Skip branches whose name starts with this.                                                                                   |
 | `exclude`             | `[]`                      | Skip these branches.                                                                                                         |
@@ -405,8 +404,7 @@ All settings are in `.opencode/cascade-merge/config/cascade-merge.json`. Only a 
 | `mergeTimeoutMinutes` | `10`                      | Time limit for the merge of one branch.                                                                                      |
 | `reportFile`          | `cascade-merge-report.md` | Name of the report file. If empty, the report goes into a GitHub issue.                                                      |
 | `reportDateWise`      | `true`                    | `true` = make a new report file for every run.                                                                               |
-| `reportHistory`       | `20`                      | How many runs to keep in one report. Not used when `reportDateWise` is `true`.                                               |
-| `sessionReportFile`   | `""`                      | A file that keeps every run. Empty = turned off.                                                                             |
+| `reportHistory`       | not set (`20`)            | How many runs to keep in one report. Not used when `reportDateWise` is `true`.                                               |
 | `email`               | on                        | Email settings. See [section 12](#12-emails).                                                                                |
 
 ---

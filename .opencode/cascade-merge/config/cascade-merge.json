@@ -13,16 +13,11 @@
   "skipPrefixes": ["Backup"],
   "mainBranch": "main",
   "releasePrefix": "Release-*",
-  "allowBranchRelation": true,
   "targets": [],
   "reportEnabled": true,
   "reportTitle": "Cascade Merge Report",
-  "reportHistory": 20,
   "reportFile": "cascade-merge-report.md",
   "reportDateWise": true,
-  "sessionReportFile": "",
-  "workspace": null,
-  "nodeModulesCache": null,
   "email": {
     "enabled": true,
     "cc": ["atharv.daflapurkar@rsystems.com"]
