@@ -9,11 +9,12 @@
     exit 0   finished OK
     exit 7   finished, but one or more branches failed (conflict skipped, tests failed, push rejected)
     exit 3   another cascade-merge run is already active
+    exit 8   this computer is missing software or a GitHub login
     Ctrl+C   a person stopped it on purpose
   Retries wait RetryDelaySec, then 2x, 3x ... that long. After MaxAttempts it stops and says so; the
   saved progress stays, so a later "run cascade-merge" continues where it stopped.
-  Whenever it stops on a failure, the repo is switched back to the branch the run started from and the
-  stashed uncommitted changes are re-applied (cascade-merge.ps1 -RestoreOnly).
+  The person's checkout is never switched or stashed. Only a recovery.json left by an older version
+  is undone when a run stops on a failure (cascade-merge.ps1 -RestoreOnly).
 
   The injected-failure test hooks CASCADE_MERGE_CRASH_AT / CASCADE_MERGE_THROW_AT are cleared before a
   retry, so a test can crash the first attempt only.
@@ -159,12 +160,12 @@ while ($true) {
         break
     }
     if ($exitCode -eq $CtrlCExit) {
-        Write-StopSummary -Code $exitCode -Next 'not retrying, because you stopped it on purpose. Your branch and changes are given back. Run cascade-merge again with -Resume to continue.'
+        Write-StopSummary -Code $exitCode -Next 'not retrying, because you stopped it on purpose. Your branch and files were not touched. Run cascade-merge again with -Resume to continue.'
         Write-Supervisor 'stopped with Ctrl+C. Not retrying. Run cascade-merge again to resume.'
         break
     }
     if ($attempt -ge $MaxAttempts) {
-        Write-StopSummary -Code $exitCode -Next "gave up after $attempt attempts. Your branch and changes are being given back now. Progress is saved: run cascade-merge again with -Resume to continue, or -Fresh to start over."
+        Write-StopSummary -Code $exitCode -Next "gave up after $attempt attempts. Your branch and files were not touched. Progress is saved: run cascade-merge again with -Resume to continue, or -Fresh to start over."
         Write-Supervisor "gave up after $attempt attempts. Progress is saved: run cascade-merge again to resume, or -Fresh to start over."
         break
     }
@@ -182,7 +183,7 @@ while ($true) {
 # so a later run still resumes. Exit 3 is excluded: the recovery marker belongs to the other active run.
 $recoveryFile = Join-Path $homeRoot 'state\recovery.json'
 if ($exitCode -ne 0 -and $exitCode -ne 3 -and (Test-Path -LiteralPath $recoveryFile)) {
-    Write-Supervisor 'restoring your original branch and uncommitted changes'
+    Write-Supervisor 'undoing a branch switch left by an older version of the tool'
     $p = Start-Process -FilePath 'powershell.exe' -NoNewWindow -PassThru -ArgumentList @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', ('"{0}"' -f $syncScript), '-RestoreOnly')
     [void]$p.Handle

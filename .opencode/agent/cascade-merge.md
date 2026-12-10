@@ -49,7 +49,7 @@ Your job is to start the right command, wait for it, and report the result. Rule
 3. **Run it only once.** Do not start the command again unless the user asks again, even if the
    run failed or is still working. Do this instead:
    - **The run crashed.** Show the user the last lines that start with `::error::`. Tell the user
-     that the run saved its progress and gave back their branch and their uncommitted changes. If
+     that the run saved its progress and did not touch their branch or their files. If
      the output says `could not restore automatically`, tell the user that the next run gives them
      back instead. Tell the user to fix the cause, then say "run cascade-merge".
    - **A branch failed.** Give the user the fix from rule 6, then tell them to say

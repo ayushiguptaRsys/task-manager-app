@@ -317,7 +317,7 @@ You can stop a run at any time. Nothing breaks.
 - When it continues, it doesn't repeat work that is already done.
 - If someone pushed to a branch while the tool was stopped, the tool does that branch again.
 
-**Your uncommitted changes:** the tool hides them before it starts, and gives them back at the end. If a run stops in the middle, the next run gives them back first.
+**Your branch and files:** the tool never touches them. It does all its work in separate temporary folders, so you stay on your own branch with your uncommitted changes the whole time, even if you stop the run in the middle. You can keep working while it runs.
 
 ---
 
@@ -457,7 +457,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .opencode\cascade-merge\test
 
 ### 15.2 Check by hand
 
-**Goal:** if a run stops in the middle, you must not lose your uncommitted changes.
+**Goal:** if a run stops in the middle, you are still on your own branch, with your uncommitted changes.
 
 **Why by hand:** the automatic tests can't press Esc or close OpenCode.
 
@@ -467,13 +467,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .opencode\cascade-merge\test
 2. Add one line to any file, and save it. Don't commit it.
 3. Ask the agent to **run cascade-merge**.
 4. While it runs, stop it: press **Esc**, or close OpenCode.
-5. Open OpenCode again, and ask the agent to **resume cascade-merge**.
-6. Wait for the run to end.
+5. Check right away, before running anything else: you are still on your branch, and your new line is still in the file.
+6. Open OpenCode again, and ask the agent to **resume cascade-merge**.
+7. Wait for the run to end.
 
 **Expected result:**
 
-- You are on your branch again.
-- Your new line is still in the file.
+- At step 5 and at the end, you are on your branch, and your new line is still in the file.
 - The run continued from where it stopped. It didn't start from the beginning.
 
 Do this check two times: once with **Esc**, and once by closing OpenCode.

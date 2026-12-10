@@ -657,38 +657,12 @@ function Invoke-GitFetch {
 }
 
 # --- crash recovery for the user's local workspace ---------------------------
-# Initialize-Workspace stashes the person's uncommitted work and later switches their repo
-# to the main branch. If the script is killed (terminal closed, Ctrl+C, power loss) before
-# Restore-LocalWorkspace runs, the in-memory stash reference is lost and the stash would be
-# stranded. recovery.json persists what is needed to put everything back on the next run.
+# Older versions stashed the person's uncommitted work and switched their repo to the main
+# branch, writing recovery.json so a killed run could be undone. The checkout is no longer
+# touched, but a recovery.json left by an older version is still honoured once.
 
 function Get-RecoveryFilePath {
     return (Resolve-CascadeMergeFilePath -Path 'state\recovery.json')
-}
-
-function Save-RecoveryState {
-    # Writes recovery.json (original branch, stash, pid) so a killed run can be undone by the next run.
-    param([string]$RepoDir)
-    try {
-        $path = Get-RecoveryFilePath
-        $dir = Split-Path -Parent $path
-        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-        $obj = [ordered]@{
-            repoRoot     = $RepoDir
-            originalHead = [string]$script:originalHead
-            stashRef     = [string]$script:autoStashRef
-            pid          = $PID
-            startedAt    = (Get-Date).ToUniversalTime().ToString('o')
-        }
-        # Write to a temp file and rename, so a crash mid-write never leaves a half-written file.
-        $tmp = $path + '.tmp'
-        Set-Content -LiteralPath $tmp -Value ($obj | ConvertTo-Json) -Encoding utf8
-        Move-Item -LiteralPath $tmp -Destination $path -Force
-        Write-Host "cascade-merge:recovery-saved ($path)"
-    }
-    catch {
-        Write-Host "::warning::could not save recovery state: $($_.Exception.Message)"
-    }
 }
 
 function Clear-RecoveryState {
@@ -1658,7 +1632,9 @@ function Ensure-LocalReportExcluded {
 }
 
 function Initialize-Workspace {
-    # Prepares the local repo to work in (after stashing uncommitted changes) and outputs its path.
+    # Outputs the local repo path. The person's checkout (branch, files, stash) is never changed:
+    # every merge and test runs in a separate worktree, so stopping a run at any moment
+    # leaves them exactly where they started.
     $workDir = (& git rev-parse --show-toplevel 2>$null | Select-Object -First 1)
     if ([string]::IsNullOrWhiteSpace($workDir)) {
         throw 'Could not resolve local git root. Run cascade-merge from inside the git repository.'
@@ -1666,34 +1642,8 @@ function Initialize-Workspace {
     $workDir = $workDir.Trim()
     $script:usingLocalRepo = $true
     $script:localRepoRoot = $workDir
-    $head = (Invoke-Git -ArgList @('rev-parse', '--abbrev-ref', 'HEAD') -Dir $workDir | Select-Object -First 1)
-    if ([string]$head -eq 'HEAD') {
-        $head = (Invoke-Git -ArgList @('rev-parse', 'HEAD') -Dir $workDir | Select-Object -First 1)
-    }
-    $script:originalHead = [string]$head
     Ensure-LocalReportExcluded -RepoDir $workDir
-    $stashOut = Invoke-Git -ArgList @('stash', 'push', '-u', '-m', 'cascade-merge auto-stash') -Dir $workDir -MustSucceed $false
-    # Initialize-Workspace can run more than once (e.g. discovery then apply). Only ever
-    # set didStash to $true, never back to $false, otherwise the second call sees a clean
-    # tree and overwrites the flag, so Restore-LocalWorkspace never pops the first stash
-    # and the person's uncommitted changes stay stranded in the stash list.
-    $stashedNow = ($LASTEXITCODE -eq 0) -and ("$stashOut" -notmatch 'No local changes to save')
-    if ($stashedNow) {
-        $script:didStash = $true
-        # Pin the exact stash this script created, so the restore below pops our own
-        # stash and not whatever else happens to be on top of the stash list.
-        # Only the FIRST stash of a run counts: a later Initialize-Workspace call must
-        # not overwrite the ref, or the restore applies the wrong stash.
-        if ([string]::IsNullOrWhiteSpace($script:autoStashRef)) {
-            $script:autoStashRef = [string]((Invoke-Git -ArgList @('rev-parse', '--verify', 'refs/stash') -Dir $workDir -MustSucceed $false) | Select-Object -First 1)
-        }
-    }
-    # Persist how to undo this on disk (first call of a run, or whenever a new stash was made),
-    # so a killed run can be recovered at the start of the next one.
-    if ($stashedNow -or -not (Test-Path -LiteralPath (Get-RecoveryFilePath))) {
-        Save-RecoveryState -RepoDir $workDir
-    }
-    Write-Host "cascade-merge:workspace=local $workDir (restore $($script:originalHead); stash=$($script:didStash))"
+    Write-Host "cascade-merge:workspace=local $workDir (your branch and files are not touched)"
     Invoke-GitFetch -Dir $workDir
     $null = Invoke-Git -ArgList @('worktree', 'prune') -Dir $workDir -MustSucceed $false
     $script:syncRepoDir = $workDir
@@ -4677,7 +4627,7 @@ try {
     }
     $planLines.Add('')
     $planLines.Add('What to expect:')
-    $planLines.Add('  - Your uncommitted changes are saved now and given back at the end.')
+    $planLines.Add('  - Your branch and files are not touched. You can stop the run at any time.')
     $planLines.Add('  - A branch is pushed only if its tests pass.')
     $planLines.Add("  - $($script:mainBranch) itself is never changed.")
     $planLines.Add('  - Each branch takes about as long as one test run.')
@@ -4696,10 +4646,6 @@ try {
     if ([string]::IsNullOrWhiteSpace($script:mainSha)) {
         $script:mainSha = ((Invoke-Git -ArgList @('rev-parse', "origin/$script:mainBranch") -Dir $workDir) | Select-Object -First 1).Trim()
     }
-
-    $null = Invoke-Git -ArgList @('checkout', '--quiet', $script:mainBranch) -Dir $workDir -MustSucceed $false
-    $null = Invoke-Git -ArgList @('reset', '--hard', "origin/$($script:mainBranch)") -Dir $workDir -MustSucceed $false
-    $null = Invoke-Git -ArgList @('clean', '-fd') -Dir $workDir -MustSucceed $false
 
     $releaseNodes = @()
     foreach ($rel in $plan) {

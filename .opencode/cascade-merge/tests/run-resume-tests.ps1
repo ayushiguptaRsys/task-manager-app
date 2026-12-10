@@ -108,8 +108,8 @@ function Get-StrayCount {
 # ------------------------------------------------------------------ test world
 
 function New-TestEnv {
-    # -AgentUncommitted: like a developer who has the agent files only as local, uncommitted changes
-    # (they exist on no other branch, so the run's auto-stash + branch switch makes them disappear).
+    # -AgentUncommitted: like a developer who has the agent files only on their own branch
+    # (they exist on no other branch, so a branch switch in their folder would make them disappear).
     param([string]$Name, [switch]$WithConflict, [string]$TargetsJson = '', [switch]$AgentUncommitted, [switch]$TsxConflictTree)
     $root = Join-Path $TestRoot $Name
     $e = @{
@@ -671,7 +671,7 @@ $Scenarios['supervisor-restarts-when-agent-files-are-uncommitted'] = {
     $r = Invoke-Sync $e -Supervised -NoWait -ScriptArgs @('-RetryDelaySec', '3') -EnvVars @{ BS_HANG_FLAG = $e.HangFlag; CASCADE_MERGE_TEST_TIMEOUT_SEC = '600' }
     Assert-That (Wait-ForText $r 'test=start Release_A' 120) 'run reached the Release_A test'
     $scriptInRepo = Join-Path $e.Repo '.opencode\cascade-merge\scripts\cascade-merge.ps1'
-    Assert-That (-not (Test-Path -LiteralPath $scriptInRepo)) 'precondition: the agent files are gone from the folder during the run (stashed)'
+    Assert-That (Test-Path -LiteralPath $scriptInRepo) 'the agent files stay in your folder during the run (your branch is not switched)'
     Remove-Item -LiteralPath $e.HangFlag -Force
     $victims = @(Get-SyncChildPids 'sup-uncommitted')
     Assert-That ($victims.Count -eq 1) "found exactly one script process to kill (found $($victims.Count))"
@@ -776,14 +776,15 @@ $Scenarios['uncommitted-work-recovered-after-kill'] = {
     Write-File (Join-Path $e.Repo 'scratch.txt') "my untracked notes`n"
     $r1 = Invoke-Sync $e -EnvVars @{ CASCADE_MERGE_CRASH_AT = 'after-merge:Release_A' }
     Assert-That ($r1.ExitCode -eq 137) 'run 1 hard-killed'
-    Assert-That ((Get-CurrentBranch $e) -eq 'main') 'the killed script left the repo on main (as expected)'
-    Assert-That ((Get-StashCount $e) -eq 1) 'your work is sitting in the auto-stash'
-    Assert-That (Test-Path (Join-Path (Get-StateDir $e) 'recovery.json')) 'recovery marker exists'
+    Assert-That ((Get-CurrentBranch $e) -eq 'work') 'right after the kill you are still on your branch'
+    Assert-That ((Get-Content -LiteralPath (Join-Path $e.Repo 'app.txt') -Raw) -match 'my uncommitted edit') 'right after the kill your tracked edit is still there'
+    Assert-That (Test-Path (Join-Path $e.Repo 'scratch.txt')) 'right after the kill your untracked file is still there'
+    Assert-That ((Get-StashCount $e) -eq 0) 'nothing was stashed'
+    Assert-That (-not (Test-Path (Join-Path (Get-StateDir $e) 'recovery.json'))) 'no recovery marker is needed'
     $r2 = Invoke-Sync $e -ScriptArgs @('-Resume')
     Assert-That ($r2.ExitCode -eq 0) "resume exited 0 (got $($r2.ExitCode))"
-    Assert-That ($r2.Output -match 'previous run did not finish cleanly') 'recovery ran first'
-    Assert-That ((Get-Content -LiteralPath (Join-Path $e.Repo 'app.txt') -Raw) -match 'my uncommitted edit') 'your tracked edit is back'
-    Assert-That (Test-Path (Join-Path $e.Repo 'scratch.txt')) 'your untracked file is back'
+    Assert-That ((Get-Content -LiteralPath (Join-Path $e.Repo 'app.txt') -Raw) -match 'my uncommitted edit') 'your tracked edit is still there after the resume'
+    Assert-That (Test-Path (Join-Path $e.Repo 'scratch.txt')) 'your untracked file is still there after the resume'
     Assert-AllSynced $e -ExpectSinglePush
     Assert-Clean $e
 }
@@ -931,6 +932,7 @@ $Scenarios['real-process-kill'] = {
     Assert-That (Wait-ForText $r1 'test=start Release_A' 120) 'run 1 is inside the (hanging) Release_A test'
     Stop-Tree -ProcId $r1.Proc.Id          # a real hard kill of the whole process tree
     $r1.Proc.WaitForExit()
+    Assert-That ((Get-CurrentBranch $e) -eq 'work') 'right after the hard kill you are still on your branch'
     Assert-That (Test-Path (Join-Path (Get-StateDir $e) 'run.lock')) 'killed run left a stale lock'
     Assert-That (Test-Path (Join-Path (Get-StateDir $e) 'run-state.json')) 'killed run left its saved progress'
     Remove-Item -LiteralPath $e.HangFlag -Force
