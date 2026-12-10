@@ -55,7 +55,7 @@ $resumeCmd = Join-Path $runtimeRoot 'resume-cascade-merge.cmd'
 Set-Content -LiteralPath $resumeCmd -Encoding ascii -Value @(
     '@echo off',
     ('cd /d "{0}"' -f $workDirAtStart),
-    ('powershell -NoProfile -STA -File "{0}" -Resume' -f (Join-Path $snapshot 'scripts\cascade-merge-supervised.ps1'))
+    ('powershell -NoProfile -ExecutionPolicy Bypass -STA -File "{0}" -Resume' -f (Join-Path $snapshot 'scripts\cascade-merge-supervised.ps1'))
 )
 # keep only the newest few copies
 Get-ChildItem -LiteralPath $runtimeRoot -Directory -ErrorAction SilentlyContinue |
@@ -130,7 +130,7 @@ $attempt = 0
 $exitCode = 1
 while ($true) {
     $attempt++
-    $childArgs = @('-NoProfile', '-STA', '-File', ('"{0}"' -f $syncScript))
+    $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', ('"{0}"' -f $syncScript))
     if ($attempt -eq 1) {
         if ($Resume) { $childArgs += '-Resume' }
         if ($Fresh) { $childArgs += '-Fresh' }
@@ -152,6 +152,10 @@ while ($true) {
     }
     if ($exitCode -eq 3) {
         Write-Supervisor 'another cascade-merge run is active. Not retrying.'
+        break
+    }
+    if ($exitCode -eq 8) {
+        Write-Supervisor 'this computer is missing something the tool needs (see the errors above). Not retrying.'
         break
     }
     if ($exitCode -eq $CtrlCExit) {
@@ -180,7 +184,7 @@ $recoveryFile = Join-Path $homeRoot 'state\recovery.json'
 if ($exitCode -ne 0 -and $exitCode -ne 3 -and (Test-Path -LiteralPath $recoveryFile)) {
     Write-Supervisor 'restoring your original branch and uncommitted changes'
     $p = Start-Process -FilePath 'powershell.exe' -NoNewWindow -PassThru -ArgumentList @(
-        '-NoProfile', '-STA', '-File', ('"{0}"' -f $syncScript), '-RestoreOnly')
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', ('"{0}"' -f $syncScript), '-RestoreOnly')
     [void]$p.Handle
     $p.WaitForExit()
     if ($p.ExitCode -ne 0 -or (Test-Path -LiteralPath $recoveryFile)) {

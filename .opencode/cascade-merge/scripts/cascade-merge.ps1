@@ -9,7 +9,7 @@ param(
 )
 
 if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
-    $pass = @('-NoProfile', '-STA', '-File', $PSCommandPath)
+    $pass = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', $PSCommandPath)
     if ($Resume) { $pass += '-Resume' }
     if ($Fresh) { $pass += '-Fresh' }
     if ($RestoreOnly) { $pass += '-RestoreOnly' }
@@ -3732,6 +3732,44 @@ function Invoke-SyncNodeWave {
     Write-Output -NoEnumerate $okByBranch
 }
 
+function Get-MissingPrerequisites {
+    # Software this computer needs before anything is touched. Returns one "what - how to fix" line per problem.
+    $missing = New-Object System.Collections.Generic.List[string]
+    if ($null -eq (Get-Command git -ErrorAction SilentlyContinue)) {
+        $missing.Add('Git is not installed. Install it from https://git-scm.com/download/win, then open a new terminal.')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:CASCADE_MERGE_TEST_CMD)) { return ,$missing }
+    $tools = New-Object System.Collections.Generic.List[string]
+    if ($script:useTestCommand) {
+        $first = ([string]$script:testCmd).Trim()
+        if ($first -match '^"([^"]+)"') { $first = $Matches[1] } else { $first = ($first -split '\s+')[0] }
+        if ($first) { $tools.Add($first) }
+    }
+    else { $tools.Add('node') }
+    if (Test-Path -LiteralPath (Join-Path (Get-Location).Path 'package.json')) { $tools.Add('npm') }
+    foreach ($tool in @($tools | Select-Object -Unique)) {
+        if ($null -ne (Get-Command $tool -ErrorAction SilentlyContinue)) { continue }
+        if ($tool -in @('node', 'npm', 'npx')) {
+            $missing.Add("'$tool' was not found. Install Node.js (it includes npm) from https://nodejs.org, then open a new terminal.")
+        }
+        else {
+            $missing.Add("'$tool' was not found. It is the first word of testCommand in config/cascade-merge.json. Install it, or change testCommand.")
+        }
+    }
+    return ,$missing
+}
+
+function Stop-ForPrerequisites {
+    # Ends the run before any branch is touched. Exit 8 tells the supervisor not to retry: retrying cannot install software.
+    param([string[]]$Problems)
+    Write-Host ''
+    Write-Host '  THIS COMPUTER IS NOT READY FOR CASCADE-MERGE. Nothing was changed.'
+    foreach ($p in $Problems) { Write-Host "::error::$p" }
+    Write-Host '  Fix the items above, then run cascade-merge again.'
+    Write-Host 'cascade-merge:fatal=prerequisites-missing'
+    exit 8
+}
+
 # --- setup ---------------------------------------------------------------
 
 try {
@@ -4129,9 +4167,8 @@ try {
         Invoke-GithubApi -Method PATCH -Path "repos/$script:repoFullName/issues/$issueNumber" -Body $payload | Out-Null
     }
 
-    if ($null -eq (Get-Command git -ErrorAction SilentlyContinue)) {
-        throw 'git is not available.'
-    }
+    $missingPrereqs = Get-MissingPrerequisites
+    if ($missingPrereqs.Count -gt 0) { Stop-ForPrerequisites -Problems @($missingPrereqs) }
 
     # Test hook: CASCADE_MERGE_OFFLINE=1 skips every GitHub call (repo lookup, token, PR and branch
     # listing). It needs "targets" in the config, which supplies the plan instead.
@@ -4163,7 +4200,10 @@ try {
         }
         Write-Host "cascade-merge:repo=$script:repoFullName"
 
-        $script:token = Get-GitHubToken
+        try { $script:token = Get-GitHubToken }
+        catch {
+            Stop-ForPrerequisites -Problems @('Git has no GitHub login on this computer. Run "git pull" once in this repository and sign in to GitHub when asked.')
+        }
         Write-Host 'cascade-merge:auth=git-credentials (Git Credential Manager)'
     }
 

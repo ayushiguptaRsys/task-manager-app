@@ -29,6 +29,20 @@ You start it with one command, and it does all the merging, testing and pushing 
 
 The tool is careful. It never changes `main`, and it tests every branch before it pushes it to GitHub. See [section 14](#14-safety-rules) for all the safety rules.
 
+### What you need on your computer
+
+You don't need to change any Windows setting, and you don't need admin rights. You need:
+
+| What | Why | How to get it |
+| ---- | --- | ------------- |
+| Windows | The tool is written in Windows PowerShell, which comes with Windows. | Already there. |
+| Git, signed in to GitHub | To merge and push the branches. | Install [Git for Windows](https://git-scm.com/download/win). Then run `git pull` once in this repo and sign in when asked. |
+| Node.js (includes npm) | To run the test command on each branch. | Install it from [nodejs.org](https://nodejs.org). |
+| OpenCode | To start the tool by asking the agent. Optional: you can run the command in [section 3.1](#31-what-to-run) yourself. | Your team's normal setup. |
+| Outlook, signed in | Only for emails. Without it, the run still works and only the emails are skipped. | Your normal work Outlook. |
+
+You don't need to check these yourself. At the start of every run, the tool checks Git, Node.js/npm and the GitHub login. If something is missing, it stops before it changes anything and tells you what to install (end code `8`).
+
 ---
 
 ## 2. Words used here
@@ -61,11 +75,13 @@ The OpenCode agent's instructions are in `.opencode/agent/cascade-merge.md`. In 
 
 ### 3.1 What to run
 
-| If the person says          | The agent runs                                                         |
-| --------------------------- | ---------------------------------------------------------------------- |
-| **run cascade-merge**       | `.opencode/cascade-merge/scripts/cascade-merge-supervised.ps1`         |
-| **resume cascade-merge**    | `.opencode/cascade-merge/scripts/cascade-merge-supervised.ps1 -Resume` |
-| **run cascade-merge fresh** | `.opencode/cascade-merge/scripts/cascade-merge-supervised.ps1 -Fresh`  |
+| If the person says          | The agent runs                                                                                                            |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| **run cascade-merge**       | `powershell -NoProfile -ExecutionPolicy Bypass -File .opencode/cascade-merge/scripts/cascade-merge-supervised.ps1`         |
+| **resume cascade-merge**    | `powershell -NoProfile -ExecutionPolicy Bypass -File .opencode/cascade-merge/scripts/cascade-merge-supervised.ps1 -Resume` |
+| **run cascade-merge fresh** | `powershell -NoProfile -ExecutionPolicy Bypass -File .opencode/cascade-merge/scripts/cascade-merge-supervised.ps1 -Fresh`  |
+
+`-ExecutionPolicy Bypass` lets the scripts run on computers where Windows blocks PowerShell scripts by default. It applies only to that one command and changes no setting on the computer.
 
 These are not three different jobs. The tool decides what to do from its saved progress:
 
@@ -283,9 +299,10 @@ When the tool finishes, it gives a number:
 | `0`  | Everything worked.                     |
 | `7`  | It finished, but some branches failed. |
 | `3`  | An earlier run is still working.       |
+| `8`  | This computer is missing something the tool needs (Git, Node.js/npm, or a GitHub login). Nothing was changed. |
 | `1`  | The tool crashed.                      |
 
-If the tool crashes, it starts again by itself. It tries up to 3 times in total.
+If the tool crashes, it starts again by itself. It tries up to 3 times in total. It does not retry code `8`: install what the error message names, then run it again.
 
 ---
 
@@ -433,9 +450,9 @@ Run these only after you change the tool's scripts. They use a temporary copy of
 You can ask the agent to run them, or type them in any terminal.
 
 ```powershell
-powershell -NoProfile -File .opencode\cascade-merge\tests\run-resume-tests.ps1           # run all tests
-powershell -NoProfile -File .opencode\cascade-merge\tests\run-resume-tests.ps1 -List     # show the list of tests
-powershell -NoProfile -File .opencode\cascade-merge\tests\run-conflict-type-tests.ps1    # run the conflict tests
+powershell -NoProfile -ExecutionPolicy Bypass -File .opencode\cascade-merge\tests\run-resume-tests.ps1           # run all tests
+powershell -NoProfile -ExecutionPolicy Bypass -File .opencode\cascade-merge\tests\run-resume-tests.ps1 -List     # show the list of tests
+powershell -NoProfile -ExecutionPolicy Bypass -File .opencode\cascade-merge\tests\run-conflict-type-tests.ps1    # run the conflict tests
 ```
 
 ### 15.2 Check by hand
