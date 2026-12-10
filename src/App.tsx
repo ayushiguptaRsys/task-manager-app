@@ -4,7 +4,7 @@ import Test from "./Test";
 function App() {
   return (
     <>
-      Demo On 5 Nov 2026
+      Demo On 10 Dec 2026
       <button>Sync email to calendar</button>
       <Test />
     </>
