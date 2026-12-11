@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Runs cascade-merge.ps1 and, if it dies unexpectedly (crash, kill, error), runs it again with -Resume
+  Runs cascade-merge.ps1 and, if it dies unexpectedly (crash, kill, error), runs it again in resume mode
   so it continues where it stopped. Nobody has to notice and restart it by hand.
 
 .DESCRIPTION
@@ -160,13 +160,13 @@ while ($true) {
         break
     }
     if ($exitCode -eq $CtrlCExit) {
-        Write-StopSummary -Code $exitCode -Next 'not retrying, because you stopped it on purpose. Your branch and files were not touched. Run cascade-merge again with -Resume to continue.'
+        Write-StopSummary -Code $exitCode -Next 'not retrying, because you stopped it on purpose. Your branch and files were not touched. Run "resume cascade-merge" to continue.'
         Write-Supervisor 'stopped with Ctrl+C. Not retrying. Run cascade-merge again to resume.'
         break
     }
     if ($attempt -ge $MaxAttempts) {
-        Write-StopSummary -Code $exitCode -Next "gave up after $attempt attempts. Your branch and files were not touched. Progress is saved: run cascade-merge again with -Resume to continue, or -Fresh to start over."
-        Write-Supervisor "gave up after $attempt attempts. Progress is saved: run cascade-merge again to resume, or -Fresh to start over."
+        Write-StopSummary -Code $exitCode -Next "gave up after $attempt attempts. Your branch and files were not touched. Progress is saved: run ""resume cascade-merge"" to continue, or run ""run cascade-merge fresh"" to start over."
+        Write-Supervisor "gave up after $attempt attempts. Progress is saved: run ""resume cascade-merge"" to continue, or run ""run cascade-merge fresh"" to start over."
         break
     }
     $delay = $RetryDelaySec * $attempt

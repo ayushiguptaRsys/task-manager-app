@@ -944,6 +944,20 @@ $Scenarios['real-process-kill'] = {
     Assert-Clean $e
 }
 
+$Scenarios['restored-stale-lock-dead-pid'] = {
+    # Simulates a state artifact restore that includes run.lock from a dead process.
+    $e = New-TestEnv 'restored-lock'
+    $stateDir = Get-StateDir $e
+    New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+    Write-File (Join-Path $stateDir 'run.lock') '{"pid":999999,"startedAt":"2000-01-01T00:00:00.0000000Z"}'
+    $r = Invoke-Sync $e -ScriptArgs @('-Resume')
+    Assert-That ($r.ExitCode -eq 0) "restored stale lock run exited 0 (got $($r.ExitCode))"
+    Assert-That ($r.ExitCode -ne 3) 'restored stale lock did not fail as already-running'
+    Assert-That ($r.Output -match 'lock=stale') 'restored stale lock was taken over'
+    Assert-AllSynced $e -ExpectSinglePush
+    Assert-Clean $e
+}
+
 $Scenarios['resume-without-saved-run-is-fresh'] = {
     # Invoking the resume path when nothing was ever interrupted must just run normally.
     $e = New-TestEnv 'resume-nostate'

@@ -1,14 +1,25 @@
 name: Cascade merge
 
 on:
-  push:
+  pull_request:
+    types: [closed]
     branches: [main]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Cascade mode
+        required: true
+        type: choice
+        options:
+          - run
+          - resume
+          - fresh
+        default: run
 
 permissions:
   contents: write
   pull-requests: read
-  issues: write
+  actions: read
 
 concurrency:
   group: cascade-merge
@@ -16,6 +27,7 @@ concurrency:
 
 jobs:
   sync:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
     runs-on: windows-latest
     timeout-minutes: 90
 
@@ -23,16 +35,87 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
+          ref: main
           fetch-depth: 0
           persist-credentials: true
 
+      - name: Resolve run mode
+        id: mode
+        shell: pwsh
+        run: |
+          $mode = '${{ inputs.mode }}'
+          if ([string]::IsNullOrWhiteSpace($mode)) { $mode = 'run' }
+          $args = ''
+          if ($mode -eq 'resume') { $args = '-Resume' }
+          elseif ($mode -eq 'fresh') { $args = '-Fresh' }
+          "mode=$mode" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "script_args=$args" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Find previous completed cascade run
+        id: previous-run
+        if: steps.mode.outputs.mode != 'fresh'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $current = [int64]$env:GITHUB_RUN_ID
+          $runs = gh run list --workflow cascade-merge.yml --status completed --json databaseId --limit 20 | ConvertFrom-Json
+          $previous = $runs | Where-Object { [int64]$_.databaseId -ne $current } | Select-Object -First 1
+          if ($null -eq $previous) {
+            Write-Host "No prior completed cascade-merge run found; resume will start from beginning."
+            "run_id=" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+          else {
+            Write-Host "Using prior run id $($previous.databaseId) for resume artifacts."
+            "run_id=$($previous.databaseId)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+
+      - name: Download previous state artifact
+        if: steps.mode.outputs.mode != 'fresh' && steps.previous-run.outputs.run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: cascade-merge-state
+          path: .opencode/cascade-merge/state
+          run-id: ${{ steps.previous-run.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Remove restored stale run lock
+        if: steps.mode.outputs.mode != 'fresh' && steps.previous-run.outputs.run_id != ''
+        shell: pwsh
+        run: |
+          $lock = '.opencode/cascade-merge/state/run.lock'
+          if (Test-Path -LiteralPath $lock) {
+            Remove-Item -LiteralPath $lock -Force
+            Write-Host "Removed restored lock file: $lock"
+          }
+
+      - name: Ensure test prerequisites
+        shell: pwsh
+        run: |
+          $configPath = '.opencode/cascade-merge/config/cascade-merge.json'
+          if (-not (Test-Path -LiteralPath $configPath)) {
+            Write-Host "::error::Missing cascade merge config: $configPath"
+            exit 1
+          }
+          $cfg = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+          $testsEnabled = $false
+          if ($cfg.PSObject.Properties.Name -contains 'useTestCommand') {
+            $testsEnabled = [bool]$cfg.useTestCommand
+          }
+          if ($testsEnabled -and -not (Test-Path -LiteralPath 'package.json')) {
+            Write-Host "::error::Tests are enabled in $configPath but package.json is missing at repository root."
+            exit 1
+          }
+
       - name: Set up Node.js
+        if: hashFiles('package.json') != ''
         uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
 
       - name: Install dependencies
+        if: hashFiles('package.json') != ''
         shell: pwsh
         run: npm ci --no-audit --no-fund
 
@@ -51,4 +134,28 @@ jobs:
           CASCADE_MERGE_EMAIL_FROM: ${{ vars.CASCADE_MERGE_EMAIL_FROM }}
           CASCADE_MERGE_SMTP_HOST: ${{ vars.CASCADE_MERGE_SMTP_HOST }}
         run: |
-          powershell.exe -NoProfile -STA -File .\.opencode\cascade-merge\scripts\cascade-merge-supervised.ps1
+          $args = '${{ steps.mode.outputs.script_args }}'
+          if ([string]::IsNullOrWhiteSpace($args)) {
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\.opencode\cascade-merge\scripts\cascade-merge-supervised.ps1
+          }
+          else {
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\.opencode\cascade-merge\scripts\cascade-merge-supervised.ps1 $args
+          }
+
+      - name: Upload cascade state artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cascade-merge-state
+          path: .opencode/cascade-merge/state/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Upload cascade reports artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cascade-merge-reports
+          path: .opencode/cascade-merge/reports/
+          retention-days: 30
+          if-no-files-found: warn
