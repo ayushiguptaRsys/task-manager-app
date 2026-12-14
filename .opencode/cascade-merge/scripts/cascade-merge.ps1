@@ -1114,6 +1114,7 @@ function Initialize-RunState {
                 Write-Host 'cascade-merge: -Resume given; continuing where it stopped'
             }
             else {
+                Write-Host 'cascade-merge: run detected unfinished state data in state/run-state.json; resuming from saved progress'
                 Write-Host 'cascade-merge: continuing the interrupted run where it stopped (use -Fresh to start over)'
             }
         }
@@ -3779,7 +3780,21 @@ try {
     Write-Host ("cascade-merge:timeouts test={0}s merge={1}s" -f $script:testTimeoutSec, $script:mergeTimeoutSec)
 
     # Test-BranchExcluded reads this script-scoped list.
-    $exclude = @($exclude | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { ([string]$_).Trim() } | Select-Object -Unique)
+    # Accept both legacy string entries and object entries such as { "name": "Release-X" }.
+    $normalizedExclude = @()
+    foreach ($item in @($exclude)) {
+        $name = $null
+        if ($item -is [string]) {
+            $name = [string]$item
+        }
+        elseif ($null -ne $item -and $item.PSObject -and $item.PSObject.Properties['name']) {
+            $name = [string]$item.name
+        }
+        if (-not [string]::IsNullOrWhiteSpace($name)) {
+            $normalizedExclude += $name.Trim()
+        }
+    }
+    $exclude = @($normalizedExclude | Select-Object -Unique)
     $script:exclude = $exclude
 
     # Non-numeric or non-positive PR entries in the config are ignored.

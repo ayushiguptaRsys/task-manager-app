@@ -188,6 +188,7 @@ Supervisor retry policy: retry only crash/exit `1`, max 3 total attempts.
 ## 10. Stopping and starting again
 
 - `run` and `resume` both continue saved progress when it exists.
+- When `run` finds unfinished data in `state/run-state.json`, it prints a resume notice and continues from saved progress.
 - `fresh` means one action: clear saved run state and process every branch from the beginning.
 - `fresh` never rewrites history or undoes already pushed commits.
 

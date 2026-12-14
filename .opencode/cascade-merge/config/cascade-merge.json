@@ -5,8 +5,8 @@
   "mergeTimeoutMinutes": 10,
   "testCommand": "npm run build",
   "useTestCommand": true,
-  "syncMode": "pr-only",
-  "exclude": ["Release-5", "Release-6"],
+  "syncMode": "both",
+  "exclude": [],
   "excludePatterns": [],
   "excludePRs": [],
   "skipPrefixes": ["Backup"],
@@ -19,6 +19,6 @@
   "reportDateWise": true,
   "email": {
     "enabled": true,
-    "cc": ["atharv.daflapurkar@rsystems.com"]
+    "cc": []
   }
 }
