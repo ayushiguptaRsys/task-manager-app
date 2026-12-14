@@ -634,7 +634,7 @@ $Scenarios['supervisor-auto-resumes-after-crash'] = {
     Assert-That ($r.ExitCode -eq 0) "supervisor finished OK on its own (exit $($r.ExitCode))"
     Assert-That ($r.Output -match 'attempt 1 ended with exit code 137') 'attempt 1 was hard-killed'
     Assert-That ($r.Output -match 'resuming in 1 s') 'supervisor decided to resume by itself'
-    Assert-That ($r.Output -match 'attempt 2 of 3') 'attempt 2 started automatically'
+    Assert-That ($r.Output -match 'attempt 2 \(') 'attempt 2 started automatically'
     Assert-That ($r.Output -match 'attempt 2 ended with exit code 0') 'attempt 2 finished OK'
     Assert-That ($r.Output.Contains('test=reused Release_A')) 'attempt 2 reused the finished tests'
     Assert-AllSynced $e -ExpectSinglePush
@@ -657,7 +657,7 @@ $Scenarios['supervisor-restarts-after-external-kill'] = {
     Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($e.HangSecs) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Assert-That ($r.Output -match 'attempt 1 ended with exit code') 'wrapper noticed attempt 1 ended'
     Assert-That ($r.Output -match 'resuming in 3 s') 'wrapper decided to resume'
-    Assert-That ($r.Output -match 'attempt 2 of 3') 'attempt 2 started on its own'
+    Assert-That ($r.Output -match 'attempt 2 \(') 'attempt 2 started on its own'
     Assert-That ($r.ExitCode -eq 0) "run finished OK after the automatic restart (exit $($r.ExitCode))"
     Assert-AllSynced $e -ExpectSinglePush
     Assert-Clean $e
@@ -678,7 +678,7 @@ $Scenarios['supervisor-restarts-when-agent-files-are-uncommitted'] = {
     foreach ($v in $victims) { Stop-Process -Id $v -Force -ErrorAction SilentlyContinue }
     $r = Wait-Sync $r 240
     Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($e.HangSecs) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Assert-That ($r.Output -match 'attempt 2 of 3') 'attempt 2 started on its own'
+    Assert-That ($r.Output -match 'attempt 2 \(') 'attempt 2 started on its own'
     Assert-That ($r.Output -match 'attempt 2 ended with exit code 0') 'attempt 2 finished OK'
     Assert-That ($r.ExitCode -eq 0) "run finished OK after the automatic restart (exit $($r.ExitCode))"
     Assert-AllSynced $e -ExpectSinglePush
@@ -692,22 +692,24 @@ $Scenarios['supervisor-does-not-retry-failed-branches'] = {
     $r = Invoke-Sync $e -Supervised -ScriptArgs @('-RetryDelaySec', '1') -EnvVars @{ BS_FAIL_FLAG = $e.FailFlag }
     Assert-That ($r.ExitCode -eq 7) "run ended red, exit 7 (got $($r.ExitCode))"
     Assert-That ($r.Output -match 'Not retrying') 'supervisor said it will not retry'
-    Assert-That ($r.Output -notmatch 'attempt 2 of') 'no second attempt was started'
+    Assert-That ($r.Output -notmatch 'attempt 2 \(') 'no second attempt was started'
     Assert-That ((Get-Tip $e 'Release_B') -eq $e.Tips['Release_B']) 'Release_B (failing tests) not pushed'
     Assert-That (Test-Contains $e 'main' 'Release_A') 'Release_A still synced'
 }
 
-$Scenarios['supervisor-gives-up-after-max-attempts'] = {
-    $e = New-TestEnv 'sup-giveup'
-    # the remote disappears: every attempt fails, so the supervisor must stop after MaxAttempts
+$Scenarios['supervisor-keeps-retrying-without-limit'] = {
+    $e = New-TestEnv 'sup-retry'
+    # the remote disappears: every attempt fails. The supervisor has no attempt limit, so it must
+    # keep going past attempt 2 (it is stopped by the test, not by the supervisor giving up)
     Move-Item -LiteralPath $e.Remote -Destination ($e.Remote + '.gone') -Force
-    $r = Invoke-Sync $e -Supervised -ScriptArgs @('-RetryDelaySec', '1', '-MaxAttempts', '2')
-    Assert-That ($r.ExitCode -ne 0 -and $r.ExitCode -ne 7) "supervisor exited with a failure code (got $($r.ExitCode))"
-    Assert-That ($r.Output -match 'attempt 2 of 2') 'a second attempt was made'
-    Assert-That ($r.Output -notmatch 'attempt 3 of') 'no third attempt'
-    Assert-That ($r.Output -match 'gave up after 2 attempts') 'supervisor said it gave up'
+    $r = Invoke-Sync $e -Supervised -NoWait -ScriptArgs @('-RetryDelaySec', '1', '-MaxDelaySec', '1')
+    $reached = Wait-ForText $r 'attempt 3 (' 180
+    Stop-Tree -ProcId $r.Proc.Id
+    $r.Proc.WaitForExit()
     Move-Item -LiteralPath ($e.Remote + '.gone') -Destination $e.Remote -Force
-    Assert-That (-not (Test-Path (Join-Path (Get-StateDir $e) 'run.lock'))) 'no lock left after giving up'
+    $out = Read-Shared $r.OutFile
+    Assert-That $reached 'a third attempt was started (no attempt limit)'
+    Assert-That ($out -notmatch 'gave up') 'supervisor did not give up'
 }
 
 $Scenarios['stale-checkpoint-remote-moved'] = {
@@ -745,21 +747,25 @@ $Scenarios['lock-and-stuck-test'] = {
     Assert-That ($r2.Output -match 'already active') 'refusal message shown'
     Assert-That (Test-Path (Join-Path (Get-StateDir $e) 'run.lock')) "the active run's lock was left untouched by the refused run"
     $r1 = Wait-Sync $r1 200
-    Assert-That ($r1.ExitCode -eq 7) "run 1 finished red after the stuck test was stopped (exit $($r1.ExitCode))"
+    Assert-That ($r1.ExitCode -eq 3) "run 1 stopped on the timeout and asks to be retried (exit $($r1.ExitCode))"
     Assert-That ($r1.Output -match 'timed out') 'output reports the test timed out'
+    Assert-That (Test-Path (Join-Path (Get-StateDir $e) 'run-state.json')) 'run state kept so the retry can resume'
     Assert-That ((Get-Tip $e 'Release_A') -eq $e.Tips['Release_A']) 'Release_A (stuck tests) was not pushed'
     Assert-That ((Get-Tip $e 'A1') -eq $e.Tips['A1']) 'children of the failed release were left unchanged'
     Assert-That (Test-Contains $e 'main' 'Release_B') 'Release_B still synced (a stuck branch does not stop the others)'
     Assert-That (Test-Contains $e 'Release_B' 'B1') 'B1 still synced'
     Assert-That ((Get-StrayCount $e.HangSecs) -eq 0) 'the stuck test process tree was killed (no stray processes)'
-    Assert-Clean $e 'after the run'
+    $r3 = Invoke-Sync $e -ScriptArgs @('-Resume')
+    Assert-That ($r3.ExitCode -eq 0) "retry without the hang finished OK (exit $($r3.ExitCode))"
+    Assert-That (Test-Contains $e 'main' 'Release_A') 'retry synced Release_A after the timeout'
+    Assert-Clean $e 'after the retry'
 }
 
 $Scenarios['stuck-merge'] = {
     $e = New-TestEnv 'stuck-merge'
     Write-File $e.MergeHangFlag 'x'
     $r = Invoke-Sync $e -EnvVars @{ BS_MERGE_HANG_FLAG = $e.MergeHangFlag; CASCADE_MERGE_MERGE_TIMEOUT_SEC = '20' }
-    Assert-That ($r.ExitCode -eq 7) "run finished red (exit $($r.ExitCode))"
+    Assert-That ($r.ExitCode -eq 3) "run stopped on the merge timeout and asks to be retried (exit $($r.ExitCode))"
     Assert-That ($r.Output -match "merge for 'Release_B' exceeded") 'stuck merge of Release_B was detected and stopped'
     Assert-That ((Get-Tip $e 'Release_B') -eq $e.Tips['Release_B']) 'Release_B was left unchanged'
     Assert-That ((Get-Tip $e 'B1') -eq $e.Tips['B1']) 'B1 (child of the failed release) was left unchanged'
@@ -767,6 +773,9 @@ $Scenarios['stuck-merge'] = {
     Assert-That (Test-Contains $e 'Release_A' 'A1') 'A1 still synced'
     Assert-That (Test-Contains $e 'Release_A' 'A2') 'A2 still synced'
     Assert-That ((Get-StrayCount $e.HangSecs) -eq 0) 'the stuck git/hook processes were killed'
+    $r2 = Invoke-Sync $e -ScriptArgs @('-Resume')
+    Assert-That ($r2.ExitCode -eq 0) "retry without the hang finished OK (exit $($r2.ExitCode))"
+    Assert-That (Test-Contains $e 'main' 'Release_B') 'retry synced Release_B after the timeout'
     Assert-Clean $e
 }
 

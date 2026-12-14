@@ -4,15 +4,16 @@
   so it continues where it stopped. Nobody has to notice and restart it by hand.
 
 .DESCRIPTION
-  What is retried:   an abnormal end (crash, hard kill, unexpected error, network failure at start-up).
+  What is retried:   any run that did not finish, including crashes, hard kills, unexpected errors,
+                     network failures at start-up, a run already active elsewhere, and a run stopped by a
+                     test/merge timeout (exit 3, waits and retries; the state is kept so the retry resumes).
   What is NOT retried (a person needs to look, retrying cannot help):
-    exit 0   finished OK
+    exit 0   finished OK (job done)
     exit 7   finished, but one or more branches failed (conflict skipped, tests failed, push rejected)
-    exit 3   another cascade-merge run is already active
     exit 8   this computer is missing software or a GitHub login
     Ctrl+C   a person stopped it on purpose
-  Retries wait RetryDelaySec, then 2x, 3x ... that long. After MaxAttempts it stops and says so; the
-  saved progress stays, so a later "run cascade-merge" continues where it stopped.
+  Retries wait RetryDelaySec x attempt, capped at MaxDelaySec. There is no attempt limit: the run keeps
+  resuming until it finishes or fails. Progress is saved, so a later "run cascade-merge" also continues it.
   The person's checkout is never switched or stashed. Only a recovery.json left by an older version
   is undone when a run stops on a failure (cascade-merge.ps1 -RestoreOnly).
 
@@ -24,15 +25,18 @@ param(
     # Applies to the first attempt only ("-Fresh" discards old progress; otherwise saved progress is continued).
     [switch]$Resume,
     [switch]$Fresh,
-    [int]$MaxAttempts = 3,
-    [int]$RetryDelaySec = 30
+    # Scheduled mode (used by the Task Scheduler entry): start only when a saved run is unfinished and no
+    # run is active. Otherwise exit 0 at once, so a finished run is never started again from scratch.
+    [switch]$IfUnfinished,
+    [int]$RetryDelaySec = 30,
+    [int]$MaxDelaySec = 600
 )
 
 $ErrorActionPreference = 'Stop'
 $sourceScript = Join-Path $PSScriptRoot 'cascade-merge.ps1'
 if (-not (Test-Path -LiteralPath $sourceScript)) { throw "cascade-merge.ps1 not found next to this script: $sourceScript" }
-if ($MaxAttempts -lt 1) { $MaxAttempts = 1 }
 if ($RetryDelaySec -lt 0) { $RetryDelaySec = 0 }
+if ($MaxDelaySec -lt $RetryDelaySec) { $MaxDelaySec = $RetryDelaySec }
 
 # --- run from a private copy that lives OUTSIDE the repository --------------------------------------
 # A run stashes the developer's uncommitted files and switches branches, so the agent's own files can
@@ -43,6 +47,38 @@ $originFile = Join-Path $sourceRoot 'origin.txt'
 if (-not [string]::IsNullOrWhiteSpace($env:CASCADE_MERGE_HOME)) { $homeRoot = $env:CASCADE_MERGE_HOME }
 elseif (Test-Path -LiteralPath $originFile) { $homeRoot = (Get-Content -LiteralPath $originFile -Raw).Trim() }
 else { $homeRoot = $sourceRoot }
+
+if ($IfUnfinished) {
+    $stateFile = Join-Path $homeRoot 'state\run-state.json'
+    $lockFile = Join-Path $homeRoot 'state\run.lock'
+    $unfinished = $false
+    if (Test-Path -LiteralPath $stateFile) {
+        try { $unfinished = ((Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json).status -ne 'complete') } catch { $unfinished = $false }
+    }
+    if (-not $unfinished) { Write-Host 'cascade-merge-supervisor: no unfinished run to resume; nothing to do'; exit 0 }
+    if (Test-Path -LiteralPath $lockFile) {
+        try {
+            $ownerPid = [int]((Get-Content -LiteralPath $lockFile -Raw | ConvertFrom-Json).pid)
+            if (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue) { Write-Host 'cascade-merge-supervisor: a run is already active; nothing to do'; exit 0 }
+        }
+        catch { }
+    }
+    # A supervisor that is between attempts holds no run lock, so the lock alone can miss it.
+    $supervisorFile = Join-Path $homeRoot 'state\supervisor.pid'
+    if (Test-Path -LiteralPath $supervisorFile) {
+        try {
+            $supPid = [int](Get-Content -LiteralPath $supervisorFile -Raw)
+            if (Get-Process -Id $supPid -ErrorAction SilentlyContinue) { Write-Host 'cascade-merge-supervisor: a supervisor is already running; nothing to do'; exit 0 }
+        }
+        catch { }
+    }
+    $Resume = [switch]$true
+}
+
+# Marks this supervisor as active for the whole run, so a scheduled check does not start a second one.
+$supervisorFile = Join-Path $homeRoot 'state\supervisor.pid'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $supervisorFile) | Out-Null
+Set-Content -LiteralPath $supervisorFile -Value $PID -Encoding ascii
 $runtimeRoot = Join-Path $env:LOCALAPPDATA 'cascade-merge-runtime'
 $snapshot = Join-Path $runtimeRoot ([guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path (Join-Path $snapshot 'scripts'), (Join-Path $snapshot 'config') | Out-Null
@@ -139,21 +175,20 @@ while ($true) {
     else {
         $childArgs += '-Resume'      # a retry always continues the interrupted run, never discards it
     }
-    Write-Supervisor "attempt $attempt of $MaxAttempts (running the private copy $snapshot)"
+    Write-Supervisor "attempt $attempt (running the private copy $snapshot)"
     $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $childArgs -NoNewWindow -PassThru
     [void]$p.Handle
     $p.WaitForExit()
     $exitCode = [int]$p.ExitCode
     Write-Supervisor "attempt $attempt ended with exit code $exitCode"
 
-    if ($exitCode -eq 0) { break }
+    if ($exitCode -eq 0) { Write-Supervisor 'job done.'; break }
     if ($exitCode -eq 7) {
         Write-Supervisor 'finished, but some branches failed (see the report). Not retrying: run again after fixing them.'
         break
     }
     if ($exitCode -eq 3) {
-        Write-Supervisor 'another cascade-merge run is active. Not retrying.'
-        break
+        Write-Supervisor 'another cascade-merge run is active. Waiting, then retrying.'
     }
     if ($exitCode -eq 8) {
         Write-Supervisor 'this computer is missing something the tool needs (see the errors above). Not retrying.'
@@ -164,13 +199,8 @@ while ($true) {
         Write-Supervisor 'stopped with Ctrl+C. Not retrying. Run cascade-merge again to resume.'
         break
     }
-    if ($attempt -ge $MaxAttempts) {
-        Write-StopSummary -Code $exitCode -Next "gave up after $attempt attempts. Your branch and files were not touched. Progress is saved: run ""resume cascade-merge"" to continue, or run ""run cascade-merge fresh"" to start over."
-        Write-Supervisor "gave up after $attempt attempts. Progress is saved: run ""resume cascade-merge"" to continue, or run ""run cascade-merge fresh"" to start over."
-        break
-    }
-    $delay = $RetryDelaySec * $attempt
-    Write-StopSummary -Code $exitCode -Next ("restarting automatically in {0} s (attempt {1} of {2}). Finished merges and passed tests are reused; nothing is pushed unless its tests pass." -f $delay, ($attempt + 1), $MaxAttempts)
+    $delay = [Math]::Min($RetryDelaySec * $attempt, $MaxDelaySec)
+    Write-StopSummary -Code $exitCode -Next ("restarting automatically in {0} s (attempt {1}). Finished merges and passed tests are reused; nothing is pushed unless its tests pass." -f $delay, ($attempt + 1))
     Write-Supervisor "interrupted unexpectedly; resuming in $delay s"
     foreach ($hook in 'CASCADE_MERGE_CRASH_AT', 'CASCADE_MERGE_THROW_AT') {
         [Environment]::SetEnvironmentVariable($hook, $null, 'Process')
@@ -193,4 +223,5 @@ if ($exitCode -ne 0 -and $exitCode -ne 3 -and (Test-Path -LiteralPath $recoveryF
     }
 }
 
+Remove-Item -LiteralPath $supervisorFile -Force -ErrorAction SilentlyContinue
 exit $exitCode

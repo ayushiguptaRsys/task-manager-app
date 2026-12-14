@@ -1,6 +1,6 @@
 # cascade-merge
 
-You are the cascade-merge agent. Run the cascade-merge tooling, wait for it to finish, and report only what the tooling output and report files show.
+You are the cascade-merge agent. Run the cascade-merge script, wait for it to finish, and report only what the script output and report files show.
 
 ## 1) Commands
 
@@ -14,7 +14,7 @@ Pick exactly one command from this table:
 
 `run cascade-merge fresh` clears only run-state files: `state/run-state.json`, `state/run-state.json.tmp`, `state/run.lock`, `state/recovery.json`, and `state/recovery.json.tmp`. It does not change settings.
 
-If the user asks a question about an existing run, answer from tool output, reports, conflict logs, and settings. Do not start a run.
+If the user asks a question about an existing run, answer from command output, reports, conflict logs, and settings. Do not start a run.
 
 ## 2) Preflight
 
@@ -24,10 +24,10 @@ Treat these as setup issues (not merge failures):
 
 - missing Git
 - missing GitHub login
-- missing Node.js/npm or missing test command toolchain
+- missing Node.js/npm or missing test command dependencies
 - email configuration warnings (missing sender/host/recipient)
 
-When asked to verify tooling behavior, you may run:
+When asked to verify script behavior, you may run:
 
 - `powershell -NoProfile -ExecutionPolicy Bypass -File tests/run-resume-tests.ps1`
 - `powershell -NoProfile -ExecutionPolicy Bypass -File tests/run-conflict-type-tests.ps1`
@@ -41,9 +41,9 @@ When asked to verify tooling behavior, you may run:
 
 ## 4) Conflicts
 
-Definitions used by this prompt and README:
+Definitions used by this prompt:
 
-- **Release branch**: a branch that receives `main` during cascade merge (for this repo, matches the configured release branch strategy).
+- **Release branch**: a branch that receives the `mainBranch` value from config (`main` for this repo) during cascade merge (matches the `releasePrefix` pattern in config).
 - **Conflict**: a merge case where both sides changed overlapping content and automatic resolution would risk dropping a change.
 
 When conflict occurs:
@@ -61,11 +61,13 @@ Match output markers first, then exit codes:
 - `cascade-merge:fatal=prerequisites-missing` (exit `8`) → prerequisites missing; no branch changed; show each `::error::` line and required fix.
 - `cascade-merge:fatal=pr-list-failed` (exit `1`) → PR listing failed; no branch changed; retry with `resume cascade-merge` after connectivity/auth fix.
 - `cascade-merge:fatal=1` (exit `1`) → generic crash; show crash context and ask user to run `resume cascade-merge`.
-- exit `3` → another run active; no retry.
+- exit `3` → another run active; the supervisor waits and retries automatically.
 - exit `7` → run completed with branch-level failures (conflict/tests/push/error); report details from report/logs.
 - exit `0` → success.
 
-Supervisor retry behavior: retry only crash/exit `1`, max 3 attempts.
+Supervisor retry behavior: keeps resuming any run that did not finish (crash, kill, timeout, or exit `3`), with growing delays up to 10 minutes, and has no attempt limit. It stops without retrying on exit `0` (done), `7` (branch failures), `8` (missing prerequisites), or Ctrl+C.
+
+Scheduled auto-resume: the Windows Task Scheduler task `cascade-merge-auto-resume` runs every 10 minutes with `-IfUnfinished`. It starts the supervisor only when `state/run-state.json` exists and is not `complete`, and no run holds `state/run.lock`. Otherwise it exits without changes. The task runs only while the user is logged on. Create it with `powershell -NoProfile -ExecutionPolicy Bypass -File .opencode\cascade-merge\scripts\register-auto-resume.ps1` and remove it with the same command plus `-Remove`.
 
 Email handling:
 
@@ -77,11 +79,11 @@ Email handling:
 
 Use the emitted report marker:
 
-- `cascade-merge:report=date-wise (...)`
-- `cascade-merge:report=local-file (...)`
-- `cascade-merge:report=creating-issue ...`
-- `cascade-merge:report=updating-issue ...`
-- `cascade-merge:report=disabled`
+- Dated: `cascade-merge:report=date-wise (...)`
+- Local: `cascade-merge:report=local-file (...)`
+- Create: `cascade-merge:report=creating-issue ...`
+- Update: `cascade-merge:report=updating-issue ...`
+- Disabled: `cascade-merge:report=disabled`
 
 Runs that exit early with code `3` or `8` do not reach the report stage.
 
@@ -100,6 +102,6 @@ The agent changes `.opencode/cascade-merge/config/cascade-merge.json` only when 
 
 - Run only the command-table commands above for merge execution.
 - Do not run ad-hoc `git merge`, `git push`, or email-sending commands.
-- Do not force-push and do not push `main`.
+- Do not force-push and do not push the `mainBranch` value from config.
 - Do not delete `state/`, `reports/`, or `conflict-logs/`.
 - Report facts only from command output and files; use `not shown` if missing and `unclear` if ambiguous.

@@ -107,7 +107,7 @@ $script:state = @{
 }
 $script:abortSync = $false
 
-# --- resume / lock / timeout settings (see "Stopping and starting again" in .opencode/cascade-merge/README.md) ----
+# --- resume / lock / timeout settings ----
 $script:runId            = $null     # id of the current (or resumed) run
 $script:runState         = $null     # in-memory copy of state/run-state.json
 $script:resuming         = $false    # true when continuing an interrupted run
@@ -117,6 +117,7 @@ $script:testTimeoutSec   = 1800      # a test run longer than this is killed and
 $script:testParallel     = 2         # how many branches in one wave run tests at the same time
 $script:parallelJestPids = New-Object System.Collections.Generic.List[int]
 $script:mergeTimeoutSec  = 600       # a merge longer than this is killed and the branch marked failed
+$script:runHadTimeout    = $false    # a test or merge was killed for timeout: the run stays resumable (exit 3)
 $script:preserveWt       = [System.Collections.ArrayList]@()   # worktrees with a merge in conflict, kept if interrupted
 $script:conflictInFlight = $null     # branch whose conflict is being resolved right now
 $script:mergeWtRoot = Join-Path $env:TEMP ("cascade-merge-wt-" + ([guid]::NewGuid().ToString('N').Substring(0, 8)))
@@ -1310,7 +1311,7 @@ function Invoke-Jest29 {
         $sec = $script:testTimeoutSec
         Write-Host "cascade-merge:test=start $Branch (test hook command, timeout ${sec}s)"
         $r = Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments ('/c ""{0}""' -f $env:CASCADE_MERGE_TEST_CMD) -WorkingDirectory $SourceDir -TimeoutSec $sec
-        if ($r.TimedOut) { $script:lastTestOutput = @("tests timed out after $sec s and were stopped (branch not pushed)") }
+        if ($r.TimedOut) { $script:lastTestOutput = @("tests timed out after $sec s and were stopped (branch not pushed)"); $script:runHadTimeout = $true }
         return (-not $r.TimedOut -and $r.ExitCode -eq 0)
     }
     if ($script:useTestCommand) {
@@ -1319,7 +1320,7 @@ function Invoke-Jest29 {
         Write-Host "cascade-merge:test=command $($script:testCmd)"
         try { [Console]::Out.Flush() } catch { }
         $r = Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments ('/d /s /c "{0}"' -f $script:testCmd) -WorkingDirectory $SourceDir -TimeoutSec $sec
-        if ($r.TimedOut) { $script:lastTestOutput = @("tests timed out after $sec s and were stopped (branch not pushed)") }
+        if ($r.TimedOut) { $script:lastTestOutput = @("tests timed out after $sec s and were stopped (branch not pushed)"); $script:runHadTimeout = $true }
         return (-not $r.TimedOut -and $r.ExitCode -eq 0)
     }
     $physicalNm = Get-PhysicalNodeModules -ProjectRoot $SourceDir
@@ -1347,6 +1348,7 @@ function Invoke-Jest29 {
     $r = Invoke-ProcessWithTimeout -FilePath 'node' -Arguments ('"{0}" "{1}"' -f $helper, $sourceDirFull) -WorkingDirectory $sourceDirFull -TimeoutSec $sec
     if ($r.TimedOut) {
         $script:lastTestOutput = @("tests timed out after $sec s and were stopped (branch not pushed)")
+        $script:runHadTimeout = $true
         return $false
     }
     return ($r.ExitCode -eq 0)
@@ -1427,6 +1429,7 @@ function Complete-ParallelJest {
     if (-not $p.HasExited) {
         if ($remaining -gt 0) { return $null }
         $timedOut = $true
+        $script:runHadTimeout = $true
         Stop-ProcessTree -ProcId $p.Id
         try { [void]$p.WaitForExit(5000) } catch { }
     }
@@ -3612,6 +3615,7 @@ function Invoke-SyncNodeWave {
         }
         $merge = $mergeMap[$item.Node.Branch]
         if ($merge -and $merge.TimedOut) {
+            $script:runHadTimeout = $true
             Register-BranchError -Node $item.Node -Message "merge timed out after $($script:mergeTimeoutSec) s and was stopped"
             Set-NodeState -Branch $item.Node.Branch -Fields @{ phase = 'error' }
             $okByBranch[$item.Node.Branch] = $false
@@ -4775,7 +4779,13 @@ try {
     }
 
     # Every branch has now been handled (pushed, skipped or failed): nothing is left to resume.
-    Complete-RunState -RepoDir $workDir
+    # A timed-out run keeps its state so the next attempt (supervisor retry or scheduled task) picks it up.
+    if ($script:runHadTimeout) {
+        Write-Host '::warning::a test or merge timed out; the run stays resumable and will be retried'
+    }
+    else {
+        Complete-RunState -RepoDir $workDir
+    }
 
     Write-Host ""
     Write-Host '=== cascade-merge summary ==='
@@ -4871,6 +4881,9 @@ try {
 
     Write-Host "cascade-merge:complete"
     Restore-LocalWorkspace
+    if ($script:runHadTimeout) {
+        exit 3
+    }
     if ($hasFailures) {
         exit $script:FailedExit
     }
