@@ -14,9 +14,12 @@ const markup = renderToStaticMarkup(
   </StrictMode>,
 );
 
-assertIncludes(markup, "Demo On 10 Dec 2026", "strict mode app render");
 assertIncludes(
   markup,
-  "<button>Sync email to calendar</button>",
-  "strict mode app button render",
+  "Open menu",
+  "strict mode menu button render",
 );
+assertIncludes(markup, "Dashboard", "strict mode dashboard menu render");
+assertIncludes(markup, "Task Manager", "strict mode sidebar title render");
+assertIncludes(markup, "Demo workspace", "strict mode header chip render");
+assertIncludes(markup, "Today’s focus", "strict mode focus section render");
