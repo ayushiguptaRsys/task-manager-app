@@ -56,5 +56,13 @@ export const dashboardData: DashboardData = {
       status: "In progress",
       dueDate: "17 Dec 2026",
     },
+    {
+      id: 5,
+      title: "Finalize project roadmap",
+      owner: "Priya",
+      status: "Pending",
+      dueDate: "18 Dec 2026",
+    }
+    
   ],
 };
