@@ -8,6 +8,7 @@ function assertIncludes(haystack: string, needle: string, context: string) {
 }
 
 const markup = renderToStaticMarkup(<App />);
+const tasksMarkup = renderToStaticMarkup(<App initialActiveMenu="Tasks" />);
 
 assertIncludes(markup, "Open menu", "menu toggle button");
 assertIncludes(markup, "Task Manager", "sidebar title");
@@ -22,3 +23,5 @@ assertIncludes(markup, "Total tasks", "first summary stat label");
 assertIncludes(markup, "Completed today", "second summary stat label");
 assertIncludes(markup, "Upcoming meetings", "third summary stat label");
 assertIncludes(markup, "Today’s focus", "focus section heading");
+assertIncludes(tasksMarkup, "Task list", "task list heading when tasks menu is active");
+assertIncludes(tasksMarkup, "Finish sprint planning notes", "first task item");

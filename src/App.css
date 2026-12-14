@@ -156,8 +156,28 @@
   color: #334155;
 }
 
+.task-list {
+  list-style: none;
+  padding-left: 0;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.task-list-item {
+  display: grid;
+  grid-template-columns: 2fr 1fr 1fr;
+  gap: 0.5rem;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 0.75rem;
+}
+
 @media (max-width: 768px) {
   .app-content {
     padding: 5rem 1rem 1rem;
+  }
+
+  .task-list-item {
+    grid-template-columns: 1fr;
   }
 }
