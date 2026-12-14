@@ -65,7 +65,7 @@ Match output markers first, then exit codes:
 - exit `7` → run completed with branch-level failures (conflict/tests/push/error); report details from report/logs.
 - exit `0` → success.
 
-Supervisor retry behavior: keeps resuming any run that did not finish (crash, kill, timeout, or exit `3`), with growing delays up to 10 minutes, and has no attempt limit. It stops without retrying on exit `0` (done), `7` (branch failures), `8` (missing prerequisites), or Ctrl+C.
+Supervisor retry behavior: retries crash/generic error (`exit 1`) up to 3 total attempts with growing delays up to 10 minutes. If all 3 crash attempts fail, it reports the issue and stops. Exit `3` (another run active) keeps waiting and retrying. It stops without retrying on exit `0` (done), `7` (branch failures), `8` (missing prerequisites), or Ctrl+C.
 
 Scheduled auto-resume: the Windows Task Scheduler task `cascade-merge-auto-resume` runs every 10 minutes with `-IfUnfinished`. It starts the supervisor only when `state/run-state.json` exists and is not `complete`, and no run holds `state/run.lock`. Otherwise it exits without changes. The task runs only while the user is logged on. Create it with `powershell -NoProfile -ExecutionPolicy Bypass -File .opencode\cascade-merge\scripts\register-auto-resume.ps1` and remove it with the same command plus `-Remove`.
 

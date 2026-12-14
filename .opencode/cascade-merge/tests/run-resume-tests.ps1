@@ -691,19 +691,16 @@ $Scenarios['supervisor-does-not-retry-failed-branches'] = {
     Assert-That (Test-Contains $e 'main' 'Release_A') 'Release_A still synced'
 }
 
-$Scenarios['supervisor-keeps-retrying-without-limit'] = {
+$Scenarios['supervisor-stops-after-third-crash'] = {
     $e = New-TestEnv 'sup-retry'
-    # the remote disappears: every attempt fails. The supervisor has no attempt limit, so it must
-    # keep going past attempt 2 (it is stopped by the test, not by the supervisor giving up)
+    # the remote disappears: every attempt fails. The supervisor must stop after the third crash.
     Move-Item -LiteralPath $e.Remote -Destination ($e.Remote + '.gone') -Force
-    $r = Invoke-Sync $e -Supervised -NoWait -ScriptArgs @('-RetryDelaySec', '1', '-MaxDelaySec', '1')
-    $reached = Wait-ForText $r 'attempt 3 (' 180
-    Stop-Tree -ProcId $r.Proc.Id
-    $r.Proc.WaitForExit()
+    $r = Invoke-Sync $e -Supervised -ScriptArgs @('-RetryDelaySec', '1', '-MaxDelaySec', '1')
     Move-Item -LiteralPath ($e.Remote + '.gone') -Destination $e.Remote -Force
-    $out = Read-Shared $r.OutFile
-    Assert-That $reached 'a third attempt was started (no attempt limit)'
-    Assert-That ($out -notmatch 'gave up') 'supervisor did not give up'
+    Assert-That ($r.Output -match 'attempt 3 \(') 'third attempt was started'
+    Assert-That ($r.Output -notmatch 'attempt 4 \(') 'no fourth attempt was started'
+    Assert-That ($r.Output -match 'gave up after 3 crash attempt\(s\)') 'supervisor gave up after third crash'
+    Assert-That ($r.ExitCode -eq 1) "supervisor exits with the crash code after reaching the crash-attempt cap (exit $($r.ExitCode))"
 }
 
 $Scenarios['stale-checkpoint-remote-moved'] = {

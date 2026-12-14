@@ -12,8 +12,9 @@
     exit 7   finished, but one or more branches failed (conflict skipped, tests failed, push rejected)
     exit 8   this computer is missing software or a GitHub login
     Ctrl+C   a person stopped it on purpose
-  Retries wait RetryDelaySec x attempt, capped at MaxDelaySec. There is no attempt limit: the run keeps
-  resuming until it finishes or fails. Progress is saved, so a later "run cascade-merge" also continues it.
+  Crash retries (exit 1) are capped at MaxCrashAttempts (default 3 attempts total). Exit 3 keeps retrying
+  while another run is active. Retry waits are RetryDelaySec x attempt, capped at MaxDelaySec.
+  Progress is saved, so a later "run cascade-merge" also continues it.
   The person's checkout is never switched or stashed. Only a recovery.json left by an older version
   is undone when a run stops on a failure (cascade-merge.ps1 -RestoreOnly).
 
@@ -29,7 +30,8 @@ param(
     # run is active. Otherwise exit 0 at once, so a finished run is never started again from scratch.
     [switch]$IfUnfinished,
     [int]$RetryDelaySec = 30,
-    [int]$MaxDelaySec = 600
+    [int]$MaxDelaySec = 600,
+    [int]$MaxCrashAttempts = 3
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,6 +39,7 @@ $sourceScript = Join-Path $PSScriptRoot 'cascade-merge.ps1'
 if (-not (Test-Path -LiteralPath $sourceScript)) { throw "cascade-merge.ps1 not found next to this script: $sourceScript" }
 if ($RetryDelaySec -lt 0) { $RetryDelaySec = 0 }
 if ($MaxDelaySec -lt $RetryDelaySec) { $MaxDelaySec = $RetryDelaySec }
+if ($MaxCrashAttempts -lt 1) { $MaxCrashAttempts = 1 }
 
 # --- run from a private copy that lives OUTSIDE the repository --------------------------------------
 # A run stashes the developer's uncommitted files and switches branches, so the agent's own files can
@@ -197,6 +200,11 @@ while ($true) {
     if ($exitCode -eq $CtrlCExit) {
         Write-StopSummary -Code $exitCode -Next 'not retrying, because you stopped it on purpose. Your branch and files were not touched. Run "resume cascade-merge" to continue.'
         Write-Supervisor 'stopped with Ctrl+C. Not retrying. Run cascade-merge again to resume.'
+        break
+    }
+    if ($exitCode -eq 1 -and $attempt -ge $MaxCrashAttempts) {
+        Write-StopSummary -Code $exitCode -Next ("not retrying after {0} crash attempt(s). Fix the error shown above, then run `"resume cascade-merge`"." -f $attempt)
+        Write-Supervisor ("gave up after {0} crash attempt(s). Fix the error and run resume cascade-merge." -f $attempt)
         break
     }
     $delay = [Math]::Min($RetryDelaySec * $attempt, $MaxDelaySec)
