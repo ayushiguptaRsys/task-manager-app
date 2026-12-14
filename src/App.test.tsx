@@ -1,35 +1,32 @@
 import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
 import App from "./App";
 
-function assertIncludes(haystack: string, needle: string, context: string) {
-  if (!haystack.includes(needle)) {
-    throw new Error(`Expected ${context} to include "${needle}"`);
-  }
-}
+describe("App", () => {
+  it("renders sidebar and dashboard content", () => {
+    const markup = renderToStaticMarkup(<App />);
 
-const markup = renderToStaticMarkup(<App />);
-const tasksMarkup = renderToStaticMarkup(<App initialActiveMenu="Tasks" />);
+    expect(markup).toContain("Open menu");
+    expect(markup).toContain("Task Manager");
+    expect(markup).toContain("Workspace");
+    expect(markup).toContain("Dashboard");
+    expect(markup).toContain("Tasks");
+    expect(markup).toContain("Calendar");
+    expect(markup).toContain("Settings");
+    expect(markup).toContain("Demo workspace");
+    expect(markup).toContain(
+      "Manage your day with quick access to plans, tasks, and meetings.",
+    );
+    expect(markup).toContain("Total tasks");
+    expect(markup).toContain("Completed today");
+    expect(markup).toContain("Upcoming meetings");
+    expect(markup).toContain("Today’s focus");
+  });
 
-assertIncludes(markup, "Open menu", "menu toggle button");
-assertIncludes(markup, "Task Manager", "sidebar title");
-assertIncludes(markup, "Workspace", "sidebar subtitle");
-assertIncludes(markup, "Dashboard", "dashboard menu item");
-assertIncludes(markup, "Tasks", "tasks menu item");
-assertIncludes(markup, "Calendar", "calendar menu item");
-assertIncludes(markup, "Settings", "settings menu item");
-assertIncludes(markup, "Demo workspace", "content header chip");
-assertIncludes(
-  markup,
-  "Manage your day with quick access to plans, tasks, and meetings.",
-  "content header description",
-);
-assertIncludes(markup, "Total tasks", "first summary stat label");
-assertIncludes(markup, "Completed today", "second summary stat label");
-assertIncludes(markup, "Upcoming meetings", "third summary stat label");
-assertIncludes(markup, "Today’s focus", "focus section heading");
-assertIncludes(
-  tasksMarkup,
-  "Task list",
-  "task list heading when tasks menu is active",
-);
-assertIncludes(tasksMarkup, "Finish sprint planning notes", "first task item");
+  it("renders task list when tasks menu is active", () => {
+    const tasksMarkup = renderToStaticMarkup(<App initialActiveMenu="Tasks" />);
+
+    expect(tasksMarkup).toContain("Task list");
+    expect(tasksMarkup).toContain("Finish sprint planning notes");
+  });
+});

@@ -1,7 +1,13 @@
 import { useState } from "react";
 import "./App.css";
 
-const menuItems = ["Dashboard", "Tasks", "Calendar", "Settings"] as const;
+const menuItems = [
+  "Dashboard",
+  "Tasks",
+  "Calendar",
+  "Settings",
+  "Profile",
+] as const;
 type MenuItem = (typeof menuItems)[number];
 
 const quickStats = [
