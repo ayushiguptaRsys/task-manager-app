@@ -151,7 +151,6 @@ function New-TestEnv {
     Write-File (Join-Path $dest 'config\cascade-merge.json') @"
 {
   "skipPush": false,
-  "skipComments": true,
     "mainBranch": "main",
   "targets": $TargetsJson,
   "reportEnabled": false
@@ -428,7 +427,6 @@ $Scenarios['prefix-branch-without-pr-is-synced'] = {
     Write-File (Join-Path $r '.opencode\cascade-merge\config\cascade-merge.json') @"
 {
   "skipPush": false,
-  "skipComments": true,
   "mainBranch": "main",
   "releasePrefix": "Release-*",
   "syncMode": "both",
@@ -469,7 +467,6 @@ $Scenarios['prefix-branch-without-pr-ignored-in-pr-only-mode'] = {
     Write-File (Join-Path $r '.opencode\cascade-merge\config\cascade-merge.json') @"
 {
   "skipPush": false,
-  "skipComments": true,
   "mainBranch": "main",
   "releasePrefix": "Release-*",
   "syncMode": "pr-only",
@@ -498,7 +495,6 @@ $Scenarios['exclude-config-wildcard-skips-branch'] = {
     Write-File (Join-Path $e.Repo '.opencode\cascade-merge\config\cascade-merge.json') @"
 {
   "skipPush": false,
-  "skipComments": true,
   "mainBranch": "main",
   "exclude": ["Release_A"],
   "excludePatterns": ["B*"],
@@ -524,7 +520,6 @@ $Scenarios['exclude-config-prs-skips-branch'] = {
     Write-File (Join-Path $e.Repo '.opencode\cascade-merge\config\cascade-merge.json') @"
 {
   "skipPush": false,
-  "skipComments": true,
   "mainBranch": "main",
   "excludePRs": [123, "not-a-number", 456],
   "targets": [ { "release": "Release_A", "children": ["A1", "A2"] }, { "release": "Release_B", "children": ["B1"] } ],
@@ -544,7 +539,6 @@ $Scenarios['date-wise-report-folders'] = {
     Write-File (Join-Path $e.Repo '.opencode\cascade-merge\config\cascade-merge.json') @"
 {
   "skipPush": false,
-  "skipComments": true,
   "mainBranch": "main",
   "targets": [ { "release": "Release_A", "children": ["A1"] } ],
   "reportEnabled": true,

@@ -213,6 +213,8 @@ Live progress is written to:
 
 Email configuration warnings are not branch-merge failures.
 
+Cascade Merge does not post comments on pull requests. Run reports and configured emails are used to share results.
+
 ### 12.2 Recipient derivation and domain setting
 
 Recipient derivation order:
@@ -270,7 +272,15 @@ Manual verification flow:
 
 ### 15.3 New-repo onboarding
 
-Start with `skipPush=true`, verify branch targeting and reporting, then enable pushes.
+To check a new setup before allowing pushes:
+
+1. Set `"skipPush": true` in `.opencode/cascade-merge/config/cascade-merge.json`.
+2. Run Cascade Merge on test branches and check which branches it selected and the report it created.
+3. After confirming the results and getting approval to push, set `"skipPush": false`.
+
+When `"skipPush": true`, Cascade Merge still merges changes and runs the configured build check, but it does not push branch updates. It may still save run state, create reports, and send configured notifications.
+
+The current setting in this repository is `"skipPush": false`, so successful updates may be pushed.
 
 ---
 

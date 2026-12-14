@@ -33,10 +33,9 @@ foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
 $missing = @($needed | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
 if ($missing.Count -gt 0) { throw "functions not found in cascade-merge.ps1: $($missing -join ', ')" }
 
-# Side effects that are irrelevant here (crash hooks, PR comments, run summary).
+# Side effects that are irrelevant here (crash hooks, email, run summary).
 function Test-CrashPoint { param([string]$Name) }
-function Notify-Pr { param([hashtable]$Node, [string]$Message) }
-function Test-ReleasePrefix { param([string]$Name) return $true }
+function Send-ConflictEmail { }
 $script:lastConflictReason = $null
 function Add-BranchResult {
     param([string]$Branch, [string]$Source, [string]$Action, [string]$Reason = '')

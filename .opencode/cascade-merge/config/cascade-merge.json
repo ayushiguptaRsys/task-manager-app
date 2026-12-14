@@ -1,6 +1,5 @@
 {
   "skipPush": false,
-  "skipComments": true,
   "testTimeoutMinutes": 30,
   "testParallel": 4,
   "mergeTimeoutMinutes": 10,

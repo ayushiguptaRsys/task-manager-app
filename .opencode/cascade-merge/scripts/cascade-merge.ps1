@@ -38,7 +38,6 @@ $script:stepSummary   = $env:GITHUB_STEP_SUMMARY
 $script:mainSha       = $env:GITHUB_SHA
 $script:token         = $null
 $script:skipPush      = $false
-$script:skipComments  = $false
 $script:pauseBetweenBranchesSec = 5
 $script:skipPrefixes  = @()
 $script:exclude          = @()
@@ -102,7 +101,7 @@ $script:state = @{
     errors             = [System.Collections.ArrayList]@()
     errorDetails       = [System.Collections.ArrayList]@()
     testedNotPushed    = [System.Collections.ArrayList]@()
-    commentFails       = [System.Collections.ArrayList]@()
+    reportUpdateFails  = [System.Collections.ArrayList]@()
     results            = [System.Collections.ArrayList]@()
 }
 $script:abortSync = $false
@@ -544,47 +543,6 @@ function Get-ClosedPrsForHead {
                 Merged      = -not [string]::IsNullOrWhiteSpace([string]$_.merged_at)
             }
         })
-}
-
-function Add-PrComment {
-    param(
-        [int]$PrNumber,
-        [string]$Body
-    )
-    $payload = @{ body = $Body } | ConvertTo-Json
-    Invoke-GithubApi -Method POST -Path "repos/$script:repoFullName/issues/$PrNumber/comments" -Body $payload | Out-Null
-}
-
-function Notify-Pr {
-    # Comments on the node's PR, unless comments are off, the mode is prefix-only, or the branch is a release branch.
-    param(
-        [hashtable]$Node,
-        [string]$Message
-    )
-    if ($script:skipComments) {
-        Write-Log -Label 'comment-skipped' -Object @{ branch = $Node.Branch; message = $Message }
-        return
-    }
-    if ([string]$script:syncMode -eq 'prefix-only') {
-        Write-Log -Label 'comment-skipped-prefix-only' -Object @{ branch = $Node.Branch; message = $Message }
-        return
-    }
-    $branchName = [string]$Node.Branch
-    if (-not [string]::IsNullOrWhiteSpace($branchName) -and (Test-ReleasePrefix -Name $branchName)) {
-        Write-Log -Label 'comment-skipped-release-prefix' -Object @{ branch = $branchName; message = $Message }
-        return
-    }
-    if (-not ($Node.Number -and [int]$Node.Number -gt 0)) {
-        return
-    }
-    try {
-        Add-PrComment -PrNumber ([int]$Node.Number) -Body "cascade-merge: $Message"
-        Write-Log -Label 'commented' -Object @{ pr = $Node.Number; branch = $Node.Branch; status = 'success' }
-    }
-    catch {
-        [void]$script:state.commentFails.Add($Node.Branch)
-        Write-Host "::warning::could not comment on PR #$($Node.Number) for $($Node.Branch)"
-    }
 }
 
 function Test-GitRef {
@@ -2166,14 +2124,13 @@ function Get-ConflictFileDetails {
 }
 
 function Register-MergeConflict {
-    # Records an unresolved conflict everywhere it is reported: log, summary, PR comment and email.
+    # Records an unresolved conflict in the log and summary, then sends a conflict email.
     param(
         [hashtable]$Node,
         [string]$Source,
         [string]$Branch,
         [string[]]$Files,
         [string]$Reason,
-        [string]$PrMessage,
         [string[]]$Details = @()
     )
     Write-Log -Label 'merge-conflict' -Object @{ branch = $Branch; source = $Source; files = @($Files); reason = $Reason }
@@ -2191,16 +2148,11 @@ function Register-MergeConflict {
         })
     Write-Host "::warning::$Reason"
     Add-BranchResult -Branch $Branch -Source $Source -Action 'conflict' -Reason $Reason
-    if ([string]$script:syncMode -ne 'prefix-only' -and -not (Test-ReleasePrefix -Name $Branch)) {
-        Notify-Pr -Node $Node -Message $PrMessage
-    } else {
-        Write-Log -Label 'comment-skipped-prefix-only' -Object @{ branch = $Branch; message = 'conflict' }
-    }
     try {
         Send-ConflictEmail -Node $Node -Source $Source -Branch $Branch -Files $Files -Reason $Reason -Details $Details
     }
     catch {
-        # Email must never stop the sync. The conflict is already logged and commented.
+        # Email must never stop the sync. The conflict is already logged.
         Write-Host "::warning::could not send conflict email for $Branch`: $($_.Exception.Message)"
         Write-Log -Label 'email-failed' -Object @{ branch = $Branch; source = $Source; error = $_.Exception.Message }
     }
@@ -3314,7 +3266,7 @@ function Invoke-ParallelGitMerges {
 }
 
 function Set-BranchTestFailed {
-    # Records a test failure for a branch and comments on its PR.
+    # Records a test failure for a branch.
     param([hashtable]$Node, [string[]]$OutputLines)
     $branch = $Node.Branch
     $source = $Node.Source
@@ -3327,11 +3279,6 @@ function Set-BranchTestFailed {
     Write-Host "::error::tests failed on $branch; not pushed"
     Add-BranchResult -Branch $branch -Source $source -Action 'test-failed' -Reason 'tests failed - branch not pushed'
     Set-NodeState -Branch $branch -Fields @{ phase = 'test-failed' }
-    if ([string]$script:syncMode -ne 'prefix-only' -and -not (Test-ReleasePrefix -Name $branch)) {
-        Notify-Pr -Node $Node -Message "tests failed after merging '$source' into '$branch'. Branch left unchanged and not pushed."
-    } else {
-        Write-Log -Label 'comment-skipped-prefix-only' -Object @{ branch = $branch; message = 'tests failed' }
-    }
 }
 
 function Publish-MergedBranch {
@@ -3342,15 +3289,10 @@ function Publish-MergedBranch {
     $headSha = $HeadSha
     if ($null -eq $PartialFiles) { $PartialFiles = @() }
     Test-CrashPoint "after-test:$branch"
-    $srcSha = ((Invoke-Git -ArgList @('rev-parse', "origin/$source") -Dir $WorkDir) | Select-Object -First 1).Trim()
     if ($script:skipPush) {
         [void]$script:state.testedNotPushed.Add("$source -> $branch")
         Write-Log -Label 'tested-not-pushed' -Object @{ branch = $branch; source = $source }
         Add-BranchResult -Branch $branch -Source $source -Action 'tested-not-pushed' -Reason 'tests passed - push skipped (config skipPush=true)'
-        if ($Node.Number -and [int]$Node.Number -gt 0 -and [string]$script:syncMode -ne 'prefix-only' -and -not (Test-ReleasePrefix -Name $branch)) {
-            $short = $srcSha.Substring(0, [Math]::Min(7, $srcSha.Length))
-            Notify-Pr -Node $Node -Message "test merge of '$source' @ $short into '$branch' passed. Push skipped by config (skipPush=true)."
-        }
         return $true
     }
     Test-CrashPoint "before-push:$branch"
@@ -3366,11 +3308,6 @@ function Publish-MergedBranch {
         [void]$script:state.pushFailDetails.Add(@{ source = $source; branch = $branch; output = $pushErr })
         Write-Host "::error::push rejected for $branch (possibly branch protection); left unchanged"
         Add-BranchResult -Branch $branch -Source $source -Action 'push-failed' -Reason 'push rejected (branch protection or remote moved)'
-        if ([string]$script:syncMode -ne 'prefix-only' -and -not (Test-ReleasePrefix -Name $branch)) {
-            Notify-Pr -Node $Node -Message "push of '$source' into '$branch' was rejected (branch protection or remote moved). Branch left unchanged."
-        } else {
-            Write-Log -Label 'comment-skipped-prefix-only' -Object @{ branch = $branch; message = 'push-failed' }
-        }
         return $false
     }
     # Crash window on purpose: pushed, but not yet recorded. A resume must cope (the branch then
@@ -3381,13 +3318,7 @@ function Publish-MergedBranch {
     [void]$script:state.updated.Add($branch)
     Write-Log -Label 'updated' -Object @{ branch = $branch; source = $source; partial = @($PartialFiles) }
     $pushReason = 'merged and pushed to remote'
-    $pushMessage = $null
-    if ($Node.Number -and [int]$Node.Number -gt 0 -and [string]$script:syncMode -ne 'prefix-only' -and -not (Test-ReleasePrefix -Name $branch)) {
-        $short = $srcSha.Substring(0, [Math]::Min(7, $srcSha.Length))
-        $pushMessage = "merged '$source' @ $short into '$branch'. Tests passed before push."
-    }
     Add-BranchResult -Branch $branch -Source $source -Action 'updated' -Reason $pushReason
-    if ($pushMessage) { Notify-Pr -Node $Node -Message $pushMessage }
     return $true
 }
 
@@ -3432,8 +3363,7 @@ function Resolve-MergeConflictForNode {
     if ($ConflictFiles.Count -eq 0) {
         Undo-InProgressMerge -WorkDir $WorkDir -LeaveOnBranch $true
         Register-MergeConflict -Node $Node -Source $source -Branch $branch -Files $ConflictFiles `
-            -Reason "merge conflict - branch left unchanged ($($ConflictFiles.Count) file(s): $fileList)" `
-            -PrMessage "could not merge '$source' into '$branch' (conflict). Branch left unchanged; please resolve the conflict on the branch."
+            -Reason "merge conflict - branch left unchanged ($($ConflictFiles.Count) file(s): $fileList)"
         return $false
     }
     Write-Host "cascade-merge: merge conflict while merging '$source' into '$branch' ($($ConflictFiles.Count) file(s))"
@@ -3454,8 +3384,7 @@ function Resolve-MergeConflictForNode {
         if (-not $mergeReady) {
             Undo-InProgressMerge -WorkDir $WorkDir -LeaveOnBranch $true
             Register-MergeConflict -Node $Node -Source $source -Branch $branch -Files $ConflictFiles `
-                -Reason "merge conflict - resolved files could not be committed; branch left unchanged ($fileList)" `
-                -PrMessage "could not merge '$source' into '$branch' (conflict). Resolved files could not be committed. Branch left unchanged."
+                -Reason "merge conflict - resolved files could not be committed; branch left unchanged ($fileList)"
             return $false
         }
         Write-Host "cascade-merge: auto-resolve compared changes and created the merge commit"
@@ -3474,7 +3403,6 @@ function Resolve-MergeConflictForNode {
     Undo-InProgressMerge -WorkDir $WorkDir -LeaveOnBranch $true
     Register-MergeConflict -Node $Node -Source $source -Branch $branch -Files $unresolvedFiles `
         -Reason "merge conflict - could not resolve automatically without losing a change; branch left unchanged ($($unresolvedFiles.Count) file(s): $($unresolvedFiles -join ', '))" `
-        -PrMessage "could not merge '$source' into '$branch' (conflict). Both sides changed the same code, so nothing was picked automatically. Branch left unchanged; please resolve the conflict on the branch." `
         -Details $details
     return $false
 }
@@ -3495,13 +3423,6 @@ function Register-BranchError {
     [void]$script:state.errorDetails.Add(@{ source = $source; branch = $branch; message = $msg })
     Add-BranchResult -Branch $branch -Source $source -Action 'error' -Reason "unexpected error: $msg"
     try { Set-NodeState -Branch $branch -Fields @{ phase = 'error'; wtPath = '' } } catch { }
-    try {
-        if ([string]$script:syncMode -ne 'prefix-only' -and -not (Test-ReleasePrefix -Name $branch)) {
-            Notify-Pr -Node $Node -Message "unexpected error while merging '$source' into '$branch': $msg. Branch left unchanged; other branches continued."
-        } else {
-            Write-Log -Label 'comment-skipped-prefix-only' -Object @{ branch = $branch; message = 'error' }
-        }
-    } catch { }
 }
 
 function Invoke-SyncNodeWave {
@@ -3774,7 +3695,6 @@ try {
                 if ($cfg.PSObject.Properties['testCommand'])   { if ($cfg.testCommand) { $script:testCmd = [string]$cfg.testCommand } }
                 if ($cfg.PSObject.Properties['useTestCommand']) { $script:useTestCommand = [bool]$cfg.useTestCommand }
                 if ($cfg.PSObject.Properties['skipPush'])       { $script:skipPush = [bool]$cfg.skipPush }
-                if ($cfg.PSObject.Properties['skipComments'])   { $script:skipComments = [bool]$cfg.skipComments }
                 if ($cfg.PSObject.Properties['email'] -and $null -ne $cfg.email) {
                     $em = $cfg.email
                     $emailKeys = @('enabled','smtpHost','smtpPort','useSsl','from','credentialUser','credentialPasswordEnv','domain','defaultRecipient','subjectPrefix','attachReport','sendSummaryReport')
@@ -3899,8 +3819,7 @@ try {
     try { $script:mergeWtRoot = [System.IO.Path]::GetFullPath($script:mergeWtRoot) } catch { }
 
     if ($script:skipPush) {
-        $commentNote = if ($script:skipComments) { 'pushes and comments skipped' } else { 'push skipped, comments run' }
-        Write-Host "cascade-merge:mode=no-push (tests run, $commentNote)"
+        Write-Host 'cascade-merge:mode=no-push (build checks run, branch pushes skipped)'
     }
     $script:liveSummaryStatus = 'in-progress'
     Write-LiveSyncSummary
@@ -4143,7 +4062,6 @@ try {
         $offlineNeedsTargets = (@($script:targets).Count -eq 0) -and
             ($mode -notin @('prefix-only', 'both'))
         if ($offlineNeedsTargets) { throw 'CASCADE_MERGE_OFFLINE needs "targets" in config/cascade-merge.json (or syncMode prefix-only/both).' }
-        $script:skipComments = $true
         $script:repoFullName = 'offline/offline'
         Write-Host 'cascade-merge:mode=offline-test (no GitHub calls; plan comes from config targets or prefix discovery)'
     }
@@ -4757,7 +4675,7 @@ try {
         Update-StepReport
     }
     catch {
-        [void]$script:state.commentFails.Add('report-issue')
+        [void]$script:state.reportUpdateFails.Add('report-issue')
         Write-Host "::warning::could not update tracked report: $($_.Exception.Message)"
     }
 
@@ -4817,7 +4735,7 @@ try {
     Write-Host ('push failed:      {0}' -f (@($script:state.pushFails) -join ', '))
     Write-Host ('unexpected errors: {0}' -f (@($script:state.errors) -join ', '))
     Write-Host ('tested, not pushed: {0}' -f (@($script:state.testedNotPushed) -join ', '))
-    Write-Host ('comments failed:  {0}' -f (@($script:state.commentFails) -join ', '))
+    Write-Host ('report updates failed: {0}' -f (@($script:state.reportUpdateFails) -join ', '))
 
     # --- failure details on the console --------------------------------------
 
