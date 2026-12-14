@@ -3,7 +3,7 @@ import "./App.css";
 import DashboardPage from "./components/DashboardPage";
 import { dashboardData } from "./data/dashboardData";
 
-const menuItems = ["Dashboard", "Tasks", "Calendar", "Settings"];
+const menuItems = ["Dashboard", "Tasks", "Calendar", "Settings", "Profile"];
 
 function App() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
