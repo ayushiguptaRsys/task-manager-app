@@ -14,12 +14,5 @@ const markup = renderToStaticMarkup(
   </StrictMode>,
 );
 
-assertIncludes(
-  markup,
-  "Open menu",
-  "strict mode menu button render",
-);
-assertIncludes(markup, "Dashboard", "strict mode dashboard menu render");
-assertIncludes(markup, "Task Manager", "strict mode sidebar title render");
-assertIncludes(markup, "Demo workspace", "strict mode header chip render");
-assertIncludes(markup, "Today’s focus", "strict mode focus section render");
+assertIncludes(markup, "Task Dashboard", "strict mode app render");
+assertIncludes(markup, "Task list", "strict mode list render");

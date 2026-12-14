@@ -85,59 +85,56 @@
   max-width: 900px;
 }
 
-.content-header {
+.dashboard-page {
+  text-align: left;
+}
+
+.dashboard-header {
   background: #ffffff;
   border-radius: 16px;
   padding: 1.5rem;
   box-shadow: 0 10px 24px rgba(15, 23, 42, 0.1);
 }
 
-.header-chip {
+.dashboard-header h1 {
   margin: 0;
-  color: #4f46e5;
-  font-size: 0.82rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-}
-
-.content-header h1 {
-  margin: 0.4rem 0 0;
   color: #0f172a;
+  font-size: 2rem;
 }
 
-.content-header p {
-  margin: 0.5rem 0 0;
+.dashboard-header p {
+  margin-top: 0.5rem;
   color: #475569;
 }
 
-.stats-grid {
+.dashboard-metrics {
   margin-top: 1rem;
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 0.75rem;
 }
 
-.stat-card {
+.metric-card {
   background: #ffffff;
   border-radius: 12px;
   padding: 1rem;
   box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
 }
 
-.stat-card p {
+.metric-label {
   margin: 0;
   color: #64748b;
 }
 
-.stat-card strong {
+.metric-value {
   display: block;
-  margin-top: 0.3rem;
+  margin: 0.3rem 0 0;
   font-size: 1.6rem;
+  font-weight: 700;
   color: #312e81;
 }
 
-.activity-card {
+.dashboard-list {
   margin-top: 1rem;
   background: #ffffff;
   border-radius: 16px;
@@ -145,19 +142,60 @@
   box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
 }
 
-.activity-card h2 {
+.dashboard-list h2 {
   margin: 0;
   color: #0f172a;
 }
 
-.activity-card ul {
+.dashboard-list ul {
+  list-style: none;
   margin: 0.85rem 0 0;
-  padding-left: 1.25rem;
+  padding: 0;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.task-item {
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 1rem;
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.task-item h3 {
+  margin: 0;
+  color: #0f172a;
+  font-size: 1rem;
+}
+
+.task-item p {
+  margin: 0.4rem 0 0;
+  color: #475569;
+}
+
+.task-meta {
+  display: flex;
+  flex-direction: column;
+  text-align: right;
+  gap: 0.25rem;
+  font-size: 0.9rem;
   color: #334155;
 }
 
 @media (max-width: 768px) {
   .app-content {
     padding: 5rem 1rem 1rem;
+  }
+}
+
+@media (max-width: 600px) {
+  .task-item {
+    flex-direction: column;
+  }
+
+  .task-meta {
+    text-align: left;
   }
 }
