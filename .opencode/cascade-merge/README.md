@@ -220,10 +220,10 @@ Cascade Merge does not post comments on pull requests. Run reports and configure
 
 Recipient derivation order:
 1. explicit mapping from `email.recipients`
-2. default from `email.defaultRecipient`
-3. `<github-login>@<domain>` using `email.domain`
+2. commit-author email discovered from branch history (for PR creator / branch owner)
+3. default from `email.defaultRecipient`
 
-`email.domain` is the setting that supplies the domain when username-to-email derivation is used.
+`email.domain` is still used for sender/domain settings, but recipient usernames are not auto-expanded to `<github-login>@<domain>`.
 
 ### 12.3 Sending path
 

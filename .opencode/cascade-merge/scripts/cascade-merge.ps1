@@ -2282,10 +2282,9 @@ function Get-ConflictRecipient {
     # Recipient lookup order (PR/branch author first, then fallbacks):
     #   1. email.recipients[<branch>]       (person's explicit override)
     #   2. email.recipients[<github login>] (the PR author / branch owner)
-    #   3. <github login>@<email.domain>    (the PR author / branch owner)
-    #   4. earliest commit author unique to origin/<branch> (no PR: approximates creator)
-    #   5. last commit author of origin/<branch> (skips bot addresses)
-    #   6. email.defaultRecipient (guarantees a recipient when configured)
+    #   3. earliest commit author unique to origin/<branch> (no PR: approximates creator)
+    #   4. last commit author of origin/<branch> (skips bot addresses)
+    #   5. email.defaultRecipient (guarantees a recipient when configured)
     # GitHub does not record the literal branch creator, so the PR author is the
     # best stable identity; a branch with no PR falls back to the person who made
     # its first unique commit, then to the last commit author.
@@ -2304,10 +2303,6 @@ function Get-ConflictRecipient {
                 $candidates.Add([string]$script:emailRecipients[$key])
             }
         }
-    }
-
-    if ($script:emailDomain -and $login) {
-        $candidates.Add(("{0}@{1}" -f $login, $script:emailDomain))
     }
 
     $repo = [string]$script:syncRepoDir
@@ -2374,7 +2369,7 @@ function Get-RunnerEmail {
             $mapped = [string]$script:emailRecipients[$login]
             if (Test-EmailAddress $mapped) { return $mapped.Trim() }
         }
-        if ($script:emailDomain) { return ("{0}@{1}" -f $login, $script:emailDomain) }
+        if (Test-EmailAddress $script:emailDefaultRecipient) { return $script:emailDefaultRecipient.Trim() }
         return $null
     }
     return (Get-GitConfiguredEmail)
