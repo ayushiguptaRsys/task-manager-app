@@ -1,7 +1,5 @@
 import { useState } from "react";
 import "./App.css";
-import DashboardPage from "./components/DashboardPage";
-import { dashboardData } from "./data/dashboardData";
 
 const menuItems = ["Dashboard", "Tasks", "Calendar", "Settings"] as const;
 type MenuItem = (typeof menuItems)[number];
