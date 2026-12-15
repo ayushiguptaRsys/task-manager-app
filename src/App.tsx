@@ -7,6 +7,7 @@ const menuItems = [
   "Calendar",
   "Settings",
   "Profile",
+  "Reports",
 ] as const;
 type MenuItem = (typeof menuItems)[number];
 
