@@ -37,7 +37,6 @@ $script:useTestCommand = $false
 $script:stepSummary   = $env:GITHUB_STEP_SUMMARY
 $script:mainSha       = $env:GITHUB_SHA
 $script:token         = $null
-$script:skipPush      = $false
 $script:pauseBetweenBranchesSec = 5
 $script:skipPrefixes  = @()
 $script:exclude          = @()
@@ -100,7 +99,6 @@ $script:state = @{
     pushFailDetails    = [System.Collections.ArrayList]@()
     errors             = [System.Collections.ArrayList]@()
     errorDetails       = [System.Collections.ArrayList]@()
-    testedNotPushed    = [System.Collections.ArrayList]@()
     reportUpdateFails  = [System.Collections.ArrayList]@()
     results            = [System.Collections.ArrayList]@()
 }
@@ -173,7 +171,6 @@ function Get-ResultKindLabel {
     param([string]$Action)
     switch ($Action) {
         'updated'            { return 'PUSHED' }
-        'tested-not-pushed'  { return 'TESTED-OK' }
         'conflict'           { return 'CONFLICT' }
         'test-failed'        { return 'TEST-FAIL' }
         'push-failed'        { return 'PUSH-FAIL' }
@@ -245,9 +242,6 @@ function Get-SyncSummaryMarkdown {
     )
     if ($script:abortSync) {
         $lines += '- **Aborted:** user stopped the sync after a merge conflict. Later branches were not updated.'
-    }
-    if ($script:skipPush) {
-        $lines += "- **Tested, not pushed (skipPush):** $(Format-SummaryCodeList @($script:state.testedNotPushed))"
     }
     if (@($script:state.results).Count -gt 0) {
         $rows = @()
@@ -364,6 +358,76 @@ function Upsert-BranchResult {
     else { [void]$script:state.results.Add($entry) }
 }
 
+function Rebuild-OutcomeBucketsFromResults {
+    # Rebuilds status buckets from final per-branch results so resumed retries don't keep stale failures.
+    $updated = [System.Collections.ArrayList]@()
+    $skipped = [System.Collections.ArrayList]@()
+    $conflicts = [System.Collections.ArrayList]@()
+    $testFails = [System.Collections.ArrayList]@()
+    $pushFails = [System.Collections.ArrayList]@()
+    $errors = [System.Collections.ArrayList]@()
+
+    foreach ($r in @($script:state.results)) {
+        $branch = [string]$r.branch
+        $source = [string]$r.source
+        $pair = "$source -> $branch"
+        switch ([string]$r.action) {
+            'updated'    { [void]$updated.Add($branch) }
+            'up-to-date' { [void]$skipped.Add($branch) }
+            'skip'       { [void]$skipped.Add($branch) }
+            'detached'   { [void]$skipped.Add($branch) }
+            'conflict'   { [void]$conflicts.Add($pair) }
+            'test-failed' { [void]$testFails.Add($pair) }
+            'push-failed' { [void]$pushFails.Add($branch) }
+            'error'      { [void]$errors.Add($pair) }
+            default { }
+        }
+    }
+
+    $script:state.updated = $updated
+    $script:state.skipped = $skipped
+    $script:state.conflicts = $conflicts
+    $script:state.testFails = $testFails
+    $script:state.pushFails = $pushFails
+    $script:state.errors = $errors
+
+    $conflictKeys = @{}
+    foreach ($pair in @($conflicts)) { $conflictKeys[[string]$pair] = $true }
+    $testFailKeys = @{}
+    foreach ($pair in @($testFails)) { $testFailKeys[[string]$pair] = $true }
+    $errorKeys = @{}
+    foreach ($pair in @($errors)) { $errorKeys[[string]$pair] = $true }
+    $pushFailKeys = @{}
+    foreach ($branch in @($pushFails)) { $pushFailKeys[[string]$branch] = $true }
+
+    $newConflictDetails = [System.Collections.ArrayList]@()
+    foreach ($d in @($script:state.conflictDetails)) {
+        $k = ("{0} -> {1}" -f [string]$d.source, [string]$d.branch)
+        if ($conflictKeys.ContainsKey($k)) { [void]$newConflictDetails.Add($d) }
+    }
+    $script:state.conflictDetails = $newConflictDetails
+
+    $newTestFailDetails = [System.Collections.ArrayList]@()
+    foreach ($d in @($script:state.testFailDetails)) {
+        $k = ("{0} -> {1}" -f [string]$d.source, [string]$d.branch)
+        if ($testFailKeys.ContainsKey($k)) { [void]$newTestFailDetails.Add($d) }
+    }
+    $script:state.testFailDetails = $newTestFailDetails
+
+    $newErrorDetails = [System.Collections.ArrayList]@()
+    foreach ($d in @($script:state.errorDetails)) {
+        $k = ("{0} -> {1}" -f [string]$d.source, [string]$d.branch)
+        if ($errorKeys.ContainsKey($k)) { [void]$newErrorDetails.Add($d) }
+    }
+    $script:state.errorDetails = $newErrorDetails
+
+    $newPushFailDetails = [System.Collections.ArrayList]@()
+    foreach ($d in @($script:state.pushFailDetails)) {
+        if ($pushFailKeys.ContainsKey([string]$d.branch)) { [void]$newPushFailDetails.Add($d) }
+    }
+    $script:state.pushFailDetails = $newPushFailDetails
+}
+
 function Restore-LiveSummaryStateFromRunState {
     # Rebuilds the in-memory summary state from run-state.json so a resumed run does not restart the live summary from scratch.
     if (-not $script:resuming -or $null -eq $script:runState -or $null -eq $script:runState.nodes) { return }
@@ -402,12 +466,7 @@ function Restore-LiveSummaryStateFromRunState {
                 [void]$script:state.errors.Add("$source -> $branch")
                 Upsert-BranchResult -Branch ([string]$branch) -Source $source -Action 'error' -Reason 'unexpected error'
             }
-            'tested' {
-                if ($script:skipPush) {
-                    [void]$script:state.testedNotPushed.Add("$source -> $branch")
-                    Upsert-BranchResult -Branch ([string]$branch) -Source $source -Action 'tested-not-pushed' -Reason 'tests passed - push skipped (config skipPush=true)'
-                }
-            }
+            'tested' { }
             default { }
         }
     }
@@ -2766,7 +2825,7 @@ function Send-SummaryEmail {
         }
     }
     foreach ($result in @($script:state.results)) {
-        if (@('updated', 'tested-not-pushed', 'conflict', 'test-failed', 'push-failed', 'error') -notcontains [string]$result.action) { continue }
+        if (@('updated', 'conflict', 'test-failed', 'push-failed', 'error') -notcontains [string]$result.action) { continue }
         $branchName = [string]$result.branch
         $authorLogin = ''
         if ($script:branchAuthors -and $script:branchAuthors.ContainsKey($branchName)) { $authorLogin = [string]$script:branchAuthors[$branchName] }
@@ -3358,19 +3417,13 @@ function Set-BranchTestFailed {
 }
 
 function Publish-MergedBranch {
-    # Pushes a tested merge (unless skipPush) and records the result. Never pushes to the main branch.
+    # Pushes a tested merge and records the result. Never pushes to the main branch.
     param([hashtable]$Node, [string]$WorkDir, [string]$HeadSha, [string[]]$PartialFiles)
     $branch = $Node.Branch
     $source = $Node.Source
     $headSha = $HeadSha
     if ($null -eq $PartialFiles) { $PartialFiles = @() }
     Test-CrashPoint "after-test:$branch"
-    if ($script:skipPush) {
-        [void]$script:state.testedNotPushed.Add("$source -> $branch")
-        Write-Log -Label 'tested-not-pushed' -Object @{ branch = $branch; source = $source }
-        Add-BranchResult -Branch $branch -Source $source -Action 'tested-not-pushed' -Reason 'tests passed - push skipped (config skipPush=true)'
-        return $true
-    }
     Test-CrashPoint "before-push:$branch"
     if ($branch -eq $script:mainBranch) {
         throw "Layer-2 guard: refusing to push to configured main branch '$script:mainBranch'."
@@ -3770,7 +3823,6 @@ try {
                 if ($cfg.PSObject.Properties['syncMode'])      { $script:syncMode = [string]$cfg.syncMode }
                 if ($cfg.PSObject.Properties['testCommand'])   { if ($cfg.testCommand) { $script:testCmd = [string]$cfg.testCommand } }
                 if ($cfg.PSObject.Properties['useTestCommand']) { $script:useTestCommand = [bool]$cfg.useTestCommand }
-                if ($cfg.PSObject.Properties['skipPush'])       { $script:skipPush = [bool]$cfg.skipPush }
                 if ($cfg.PSObject.Properties['email'] -and $null -ne $cfg.email) {
                     $em = $cfg.email
                     $emailKeys = @('enabled','smtpHost','smtpPort','useSsl','from','credentialUser','credentialPasswordEnv','domain','defaultRecipient','subjectPrefix','attachReport','sendSummaryReport')
@@ -3908,9 +3960,6 @@ try {
     # "..\..\..\Ayushi.Gupta\..." and breaks the HTML asset name. Normalize to the long path.
     try { $script:mergeWtRoot = [System.IO.Path]::GetFullPath($script:mergeWtRoot) } catch { }
 
-    if ($script:skipPush) {
-        Write-Host 'cascade-merge:mode=no-push (build checks run, branch pushes skipped)'
-    }
     # --- report helpers (defined early so every run can write a report) -------
 
     function Get-ReportRunId {
@@ -3919,9 +3968,7 @@ try {
         $short = ''
         if ($sha) { $short = " ($sha)"; if ($short.Length -gt 9) { $short = " ($($sha.Substring(0,7)))" } }
         $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
-        $mode = ''
-        if ($script:skipPush) { $mode = ' [no-push]' }
-        return "$stamp$short$mode"
+        return "$stamp$short"
     }
 
     function Get-DateWiseReportPath {
@@ -4746,6 +4793,8 @@ try {
     Invoke-Git -ArgList @('worktree', 'prune') -Dir $workDir -MustSucceed $false
     Write-Host "cascade-merge:workspace=kept for next run ($workDir)"
 
+    Rebuild-OutcomeBucketsFromResults
+
     $hasFailures = @($script:state.conflicts).Count -gt 0 -or
         @($script:state.testFails).Count -gt 0 -or
         @($script:state.errors).Count -gt 0 -or
@@ -4801,7 +4850,6 @@ try {
     foreach ($r in $script:state.results) {
         $lbl = switch ($r.action) {
             'updated'            { 'PUSHED     ' }
-            'tested-not-pushed'  { 'TESTED OK  ' }
             'conflict'           { 'CONFLICT   ' }
             'test-failed'        { 'TEST FAIL  ' }
             'push-failed'        { 'PUSH FAIL  ' }
@@ -4824,7 +4872,6 @@ try {
     Write-Host ('tests failed:     {0}' -f (@($script:state.testFails) -join ', '))
     Write-Host ('push failed:      {0}' -f (@($script:state.pushFails) -join ', '))
     Write-Host ('unexpected errors: {0}' -f (@($script:state.errors) -join ', '))
-    Write-Host ('tested, not pushed: {0}' -f (@($script:state.testedNotPushed) -join ', '))
     Write-Host ('report updates failed: {0}' -f (@($script:state.reportUpdateFails) -join ', '))
 
     # --- failure details on the console --------------------------------------
@@ -4875,7 +4922,6 @@ try {
         errors      = @($script:state.errors)
         errorDetails = @($script:state.errorDetails)
         pushFailDetails = @($script:state.pushFailDetails)
-        testedNotPushed = @($script:state.testedNotPushed)
     }
 
     if ($hasFailures) {

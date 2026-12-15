@@ -1,5 +1,4 @@
 {
-  "skipPush": false,
   "testTimeoutMinutes": 30,
   "testParallel": 4,
   "mergeTimeoutMinutes": 10,
