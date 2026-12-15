@@ -10,7 +10,8 @@ Pick exactly one command from this table:
 | ------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `run cascade-merge`       | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cascade-merge-supervised.ps1`         | Continue an interrupted run when state exists; otherwise start a new run.            |
 | `run cascade-merge fresh` | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cascade-merge-supervised.ps1 -Fresh`  | Clear saved run state, then process every branch from the beginning.                 |
-| `resume cascade-merge`    | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cascade-merge-supervised.ps1 -Resume` | Alias of `run cascade-merge`: continue when state exists; otherwise start a new run. |
+
+`run cascade-merge` handles both cases: if saved state exists it resumes, and if no saved state exists it starts a new run.
 
 `run cascade-merge fresh` clears only run-state files: `state/run-state.json`, `state/run-state.json.tmp`, `state/run.lock`, `state/recovery.json`, and `state/recovery.json.tmp`. It does not change settings.
 
@@ -54,9 +55,9 @@ Check the error message first. If there is no specific message, use the exit cod
 
 - `cascade-merge:fatal=already-running` → Cascade Merge is already running for this project. This attempt changed no branches. Wait for it to finish; start another run only if the user asks.
 - `cascade-merge:fatal=prerequisites-missing` (exit `8`) → prerequisites missing; no branch changed; show each `::error::` line and required fix.
-- `cascade-merge:fatal=pr-list-failed` (exit `1`) → PR listing failed; no branch changed; retry with `resume cascade-merge` after connectivity/auth fix.
-- `cascade-merge:fatal=1` (exit `1`) → generic crash; show crash context and ask user to run `resume cascade-merge`.
-- exit `3` without the `already-running` message → a test or merge timed out. The supervisor stops and saves progress. Resume only if the user asks.
+- `cascade-merge:fatal=pr-list-failed` (exit `1`) → PR listing failed; no branch changed; retry by running `cascade-merge` again after connectivity/auth fix.
+- `cascade-merge:fatal=1` (exit `1`) → generic crash; show crash context and ask user to run `cascade-merge` again.
+- exit `3` without the `already-running` message → a test or merge timed out. The supervisor stops and saves progress. Run `cascade-merge` again only if the user asks.
 - exit `7` → run completed with branch-level failures (conflict/tests/push/error); report details from report/logs.
 - exit `0` → success.
 

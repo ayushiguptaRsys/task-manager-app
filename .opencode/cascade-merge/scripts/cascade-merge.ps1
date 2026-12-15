@@ -190,7 +190,18 @@ function Format-SummaryCodeList {
     if ($null -eq $Items -or @($Items).Count -eq 0) {
         return $Empty
     }
-    return (@($Items) | ForEach-Object { '`' + $_.ToString() + '`' }) -join ', '
+    $uniq = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    foreach ($item in @($Items)) {
+        $text = [string]$item
+        if ([string]::IsNullOrWhiteSpace($text)) { continue }
+        if (-not $seen.ContainsKey($text)) {
+            $seen[$text] = $true
+            [void]$uniq.Add($text)
+        }
+    }
+    if ($uniq.Count -eq 0) { return $Empty }
+    return (@($uniq) | ForEach-Object { '`' + $_.ToString() + '`' }) -join ', '
 }
 
 function Resolve-CascadeMergeFilePath {
@@ -320,16 +331,85 @@ function Add-BranchResult {
         [string]$Action,
         [string]$Reason = ''
     )
-    [void]$script:state.results.Add([pscustomobject]@{
-        branch = $Branch
-        source = $Source
-        action = $Action
-        reason = $Reason
-    })
+    Upsert-BranchResult -Branch $Branch -Source $Source -Action $Action -Reason $Reason
     Write-LiveSyncSummary
     if ($script:pauseBetweenBranchesSec -gt 0) {
         Write-Host ("cascade-merge:pause={0}s before the next branch" -f $script:pauseBetweenBranchesSec)
         Start-Sleep -Milliseconds ([int]($script:pauseBetweenBranchesSec * 1000))
+    }
+}
+
+function Upsert-BranchResult {
+    param(
+        [string]$Branch,
+        [string]$Source,
+        [string]$Action,
+        [string]$Reason = ''
+    )
+    $entry = [pscustomobject]@{
+        branch = $Branch
+        source = $Source
+        action = $Action
+        reason = $Reason
+    }
+    $existingIndex = -1
+    for ($i = 0; $i -lt $script:state.results.Count; $i++) {
+        $r = $script:state.results[$i]
+        if ([string]$r.branch -eq $Branch -and [string]$r.source -eq $Source) {
+            $existingIndex = $i
+            break
+        }
+    }
+    if ($existingIndex -ge 0) { $script:state.results[$existingIndex] = $entry }
+    else { [void]$script:state.results.Add($entry) }
+}
+
+function Restore-LiveSummaryStateFromRunState {
+    # Rebuilds the in-memory summary state from run-state.json so a resumed run does not restart the live summary from scratch.
+    if (-not $script:resuming -or $null -eq $script:runState -or $null -eq $script:runState.nodes) { return }
+    $nodeNames = @($script:runState.nodes.Keys | Sort-Object)
+    foreach ($branch in $nodeNames) {
+        $saved = $script:runState.nodes[$branch]
+        if ($null -eq $saved) { continue }
+        $source = if ($saved.source) { [string]$saved.source } else { 'unknown' }
+        $phase = [string]$saved.phase
+        switch ($phase) {
+            'pushed' {
+                [void]$script:state.updated.Add([string]$branch)
+                Upsert-BranchResult -Branch ([string]$branch) -Source $source -Action 'updated' -Reason 'merged and pushed to remote'
+            }
+            'up-to-date' {
+                [void]$script:state.skipped.Add([string]$branch)
+                Upsert-BranchResult -Branch ([string]$branch) -Source $source -Action 'up-to-date' -Reason 'already contains the source changes'
+            }
+            'conflict' {
+                [void]$script:state.conflicts.Add("$source -> $branch")
+                Upsert-BranchResult -Branch ([string]$branch) -Source $source -Action 'conflict' -Reason 'merge conflict - branch left unchanged'
+            }
+            'conflict-skipped' {
+                [void]$script:state.conflicts.Add("$source -> $branch")
+                Upsert-BranchResult -Branch ([string]$branch) -Source $source -Action 'conflict' -Reason 'merge conflict - branch left unchanged'
+            }
+            'test-failed' {
+                [void]$script:state.testFails.Add("$source -> $branch")
+                Upsert-BranchResult -Branch ([string]$branch) -Source $source -Action 'test-failed' -Reason 'tests failed - branch not pushed'
+            }
+            'push-failed' {
+                [void]$script:state.pushFails.Add([string]$branch)
+                Upsert-BranchResult -Branch ([string]$branch) -Source $source -Action 'push-failed' -Reason 'push rejected (branch protection or remote moved)'
+            }
+            'error' {
+                [void]$script:state.errors.Add("$source -> $branch")
+                Upsert-BranchResult -Branch ([string]$branch) -Source $source -Action 'error' -Reason 'unexpected error'
+            }
+            'tested' {
+                if ($script:skipPush) {
+                    [void]$script:state.testedNotPushed.Add("$source -> $branch")
+                    Upsert-BranchResult -Branch ([string]$branch) -Source $source -Action 'tested-not-pushed' -Reason 'tests passed - push skipped (config skipPush=true)'
+                }
+            }
+            default { }
+        }
     }
 }
 
@@ -3831,9 +3911,6 @@ try {
     if ($script:skipPush) {
         Write-Host 'cascade-merge:mode=no-push (build checks run, branch pushes skipped)'
     }
-    $script:liveSummaryStatus = 'in-progress'
-    Write-LiveSyncSummary
-
     # --- report helpers (defined early so every run can write a report) -------
 
     function Get-ReportRunId {
@@ -4535,6 +4612,9 @@ try {
     # --- resume decision: fresh run or continue an interrupted one -----------------
 
     Initialize-RunState
+    Restore-LiveSummaryStateFromRunState
+    $script:liveSummaryStatus = 'in-progress'
+    Write-LiveSyncSummary
 
     # --- show the plan (never waits for input) --------------------------------
 
@@ -4709,7 +4789,7 @@ try {
     # Every branch has now been handled (pushed, skipped or failed): nothing is left to resume.
     # A timed-out run keeps its state so the next attempt (supervisor retry or scheduled task) picks it up.
     if ($script:runHadTimeout) {
-        Write-Host '::warning::a test or merge timed out; progress was saved. Run "resume cascade-merge" when ready to try again.'
+        Write-Host '::warning::a test or merge timed out; progress was saved. Run "cascade-merge" again when ready to try again.'
     }
     else {
         Complete-RunState -RepoDir $workDir

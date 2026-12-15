@@ -161,7 +161,7 @@ while ($true) {
         break
     }
     if ($exitCode -eq 3) {
-        Write-StopSummary -Code $exitCode -Next 'not retrying automatically. If another run is active, wait for it to finish. If a test or merge timed out, run "resume cascade-merge" when ready.'
+        Write-StopSummary -Code $exitCode -Next 'not retrying automatically. If another run is active, wait for it to finish. If a test or merge timed out, run "cascade-merge" again when ready.'
         Write-Supervisor 'exit 3 received (another run is active or a test/merge timed out). Not retrying automatically.'
         break
     }
@@ -170,13 +170,13 @@ while ($true) {
         break
     }
     if ($exitCode -eq $CtrlCExit) {
-        Write-StopSummary -Code $exitCode -Next 'not retrying, because you stopped it on purpose. Your branch and files were not touched. Run "resume cascade-merge" to continue.'
+        Write-StopSummary -Code $exitCode -Next 'not retrying, because you stopped it on purpose. Your branch and files were not touched. Run "cascade-merge" again to continue.'
         Write-Supervisor 'stopped with Ctrl+C. Not retrying. Run cascade-merge again to resume.'
         break
     }
     if ($exitCode -eq 1 -and $attempt -ge $MaxCrashAttempts) {
-        Write-StopSummary -Code $exitCode -Next ("not retrying after {0} crash attempt(s). Fix the error shown above, then run `"resume cascade-merge`"." -f $attempt)
-        Write-Supervisor ("gave up after {0} crash attempt(s). Fix the error and run resume cascade-merge." -f $attempt)
+        Write-StopSummary -Code $exitCode -Next ("not retrying after {0} crash attempt(s). Fix the error shown above, then run `"cascade-merge`" again." -f $attempt)
+        Write-Supervisor ("gave up after {0} crash attempt(s). Fix the error and run cascade-merge again." -f $attempt)
         break
     }
     $delay = [Math]::Min($RetryDelaySec * $attempt, $MaxDelaySec)

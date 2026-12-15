@@ -47,7 +47,8 @@ The canonical agent behavior is in [`.opencode/agent/cascade-merge.md`](C:/Users
 | --- | --- | --- |
 | `run cascade-merge` | `powershell -NoProfile -ExecutionPolicy Bypass -File .opencode/cascade-merge/scripts/cascade-merge-supervised.ps1` | Continue an interrupted run when state exists; otherwise start a new run. |
 | `run cascade-merge fresh` | `powershell -NoProfile -ExecutionPolicy Bypass -File .opencode/cascade-merge/scripts/cascade-merge-supervised.ps1 -Fresh` | Clear saved run state, then process every branch from the beginning. |
-| `resume cascade-merge` | `powershell -NoProfile -ExecutionPolicy Bypass -File .opencode/cascade-merge/scripts/cascade-merge-supervised.ps1 -Resume` | Alias of `run cascade-merge`: continue when state exists; otherwise start a new run. |
+
+`run cascade-merge` handles both cases: if saved state exists it resumes, and if no saved state exists it starts a new run.
 
 `fresh` clears only run-state files: `state/run-state.json`, `state/run-state.json.tmp`, `state/run.lock`, `state/recovery.json`, and `state/recovery.json.tmp`.
 
@@ -202,6 +203,8 @@ Runs that exit early with code `3` or `8` do **not** write a report because they
 
 Live progress is written to:
 - [`.opencode/cascade-merge/cascade-merge-live-summary.md`](C:/Users/Ayushi.Gupta/task-manager-app/.opencode/cascade-merge/cascade-merge-live-summary.md)
+
+When a run is resumed, the live summary keeps already finished branch outcomes from saved run state, then continues updating from there.
 
 ---
 
