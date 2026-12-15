@@ -181,7 +181,7 @@ The run stops before branch changes when:
 | `7` | Run finished, but one or more branches failed |
 | `8` | Prerequisites missing |
 
-Supervisor retry policy: retry only crash/exit `1`, max 3 total attempts.
+The supervisor resumes unexpected crashes automatically. It retries exit `1` up to 3 attempts total. It does not retry exit `3` (another run is active or a test/merge timed out); ask it to resume later when ready.
 
 ---
 

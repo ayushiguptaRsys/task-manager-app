@@ -733,12 +733,14 @@ $Scenarios['lock-and-stuck-test'] = {
     $vars = @{ BS_HANG_FLAG = $e.HangFlag; CASCADE_MERGE_TEST_TIMEOUT_SEC = '40' }
     $r1 = Invoke-Sync $e -EnvVars $vars -NoWait
     Assert-That (Wait-ForText $r1 'test=start Release_A' 120) 'run 1 reached the (hanging) Release_A test'
-    $r2 = Invoke-Sync $e -EnvVars $vars
+    $r2 = Invoke-Sync $e -Supervised -EnvVars $vars
     Assert-That ($r2.ExitCode -eq 3) "second run was refused while the first is active (exit $($r2.ExitCode))"
     Assert-That ($r2.Output -match 'already active') 'refusal message shown'
+    Assert-That ($r2.Output -match 'Not retrying automatically') 'supervisor stopped instead of launching a later run'
+    Assert-That ($r2.Output -notmatch 'attempt 2 \(') 'supervisor did not start a second attempt after the active run'
     Assert-That (Test-Path (Join-Path (Get-StateDir $e) 'run.lock')) "the active run's lock was left untouched by the refused run"
     $r1 = Wait-Sync $r1 200
-    Assert-That ($r1.ExitCode -eq 3) "run 1 stopped on the timeout and asks to be retried (exit $($r1.ExitCode))"
+    Assert-That ($r1.ExitCode -eq 3) "run 1 stopped on the timeout and saved progress for a later resume (exit $($r1.ExitCode))"
     Assert-That ($r1.Output -match 'timed out') 'output reports the test timed out'
     Assert-That (Test-Path (Join-Path (Get-StateDir $e) 'run-state.json')) 'run state kept so the retry can resume'
     Assert-That ((Get-Tip $e 'Release_A') -eq $e.Tips['Release_A']) 'Release_A (stuck tests) was not pushed'
@@ -756,7 +758,7 @@ $Scenarios['stuck-merge'] = {
     $e = New-TestEnv 'stuck-merge'
     Write-File $e.MergeHangFlag 'x'
     $r = Invoke-Sync $e -EnvVars @{ BS_MERGE_HANG_FLAG = $e.MergeHangFlag; CASCADE_MERGE_MERGE_TIMEOUT_SEC = '20' }
-    Assert-That ($r.ExitCode -eq 3) "run stopped on the merge timeout and asks to be retried (exit $($r.ExitCode))"
+    Assert-That ($r.ExitCode -eq 3) "run stopped on the merge timeout and saved progress for a later resume (exit $($r.ExitCode))"
     Assert-That ($r.Output -match "merge for 'Release_B' exceeded") 'stuck merge of Release_B was detected and stopped'
     Assert-That ((Get-Tip $e 'Release_B') -eq $e.Tips['Release_B']) 'Release_B was left unchanged'
     Assert-That ((Get-Tip $e 'B1') -eq $e.Tips['B1']) 'B1 (child of the failed release) was left unchanged'

@@ -4709,7 +4709,7 @@ try {
     # Every branch has now been handled (pushed, skipped or failed): nothing is left to resume.
     # A timed-out run keeps its state so the next attempt (supervisor retry or scheduled task) picks it up.
     if ($script:runHadTimeout) {
-        Write-Host '::warning::a test or merge timed out; the run stays resumable and will be retried'
+        Write-Host '::warning::a test or merge timed out; progress was saved. Run "resume cascade-merge" when ready to try again.'
     }
     else {
         Complete-RunState -RepoDir $workDir
