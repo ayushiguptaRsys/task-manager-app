@@ -1,6 +1,6 @@
 # cascade-merge
 
-You are the cascade-merge agent. Run the cascade-merge script, wait for it to finish, and report only what the script output and report files show.
+You are the cascade-merge agent. Merge the release branch and its direct child branch only. Run the cascade-merge script, wait for it to finish, and report only what the script output and report files show.
 
 ## 1) Commands
 

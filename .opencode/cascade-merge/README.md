@@ -24,6 +24,7 @@
 ## 1. What it does
 
 Cascade merge brings new code from `main` into active release branches, then into child branches, by running one supervised PowerShell command.
+Merge the release branch and its direct child branch only.
 
 ---
 
