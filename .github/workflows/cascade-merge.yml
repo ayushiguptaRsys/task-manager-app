@@ -217,13 +217,42 @@ jobs:
           CASCADE_MERGE_EMAIL_FROM: ${{ vars.CASCADE_MERGE_EMAIL_FROM }}
           CASCADE_MERGE_SMTP_HOST: ${{ vars.CASCADE_MERGE_SMTP_HOST }}
         run: |
+          New-Item -ItemType Directory -Force -Path '.opencode/cascade-merge/reports' | Out-Null
+          New-Item -ItemType Directory -Force -Path '.opencode/cascade-merge/state' | Out-Null
+          $runLog = '.opencode/cascade-merge/reports/workflow-cascade-merge.log'
           $args = '${{ steps.mode.outputs.script_args }}'
           if ([string]::IsNullOrWhiteSpace($args)) {
-            powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\.opencode\cascade-merge\scripts\cascade-merge-supervised.ps1
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\.opencode\cascade-merge\scripts\cascade-merge-supervised.ps1 2>&1 | Tee-Object -FilePath $runLog
           }
           else {
-            powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\.opencode\cascade-merge\scripts\cascade-merge-supervised.ps1 $args
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\.opencode\cascade-merge\scripts\cascade-merge-supervised.ps1 $args 2>&1 | Tee-Object -FilePath $runLog
           }
+          $exitCode = $LASTEXITCODE
+          if ($exitCode -ne 0) {
+            $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
+            $summaryPath = '.opencode/cascade-merge/reports/workflow-failure-summary.md'
+            $tail = @()
+            if (Test-Path -LiteralPath $runLog) {
+              $tail = @(Get-Content -LiteralPath $runLog -Tail 80 -ErrorAction SilentlyContinue)
+            }
+            $summary = @(
+              '## Cascade Merge Workflow Failure',
+              '',
+              "Run time: $stamp",
+              "Exit code: $exitCode",
+              '',
+              'The cascade-merge script exited before writing the standard report.',
+              'Check the workflow step logs for full details.',
+              '',
+              '### Last log lines',
+              '```text'
+            ) + $tail + @(
+              '```',
+              ''
+            )
+            $summary | Set-Content -LiteralPath $summaryPath -Encoding utf8
+          }
+          exit $exitCode
 
       - name: Upload cascade state artifact
         if: always()
@@ -243,6 +272,15 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
+      - name: Upload cascade live summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cascade-merge-live-summary
+          path: .opencode/cascade-merge/cascade-merge-live-summary.md
+          retention-days: 30
+          if-no-files-found: warn
+
       - name: Prepare cascade conflict logs artifact
         if: always()
         shell: pwsh
@@ -251,8 +289,31 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           $hasConflictLog = $null -ne (Get-ChildItem -LiteralPath $dir -Recurse -File -Filter 'conflicts-*.log' -ErrorAction SilentlyContinue | Select-Object -First 1)
           if (-not $hasConflictLog) {
-            $note = Join-Path $dir 'no-conflict-logs.txt'
-            "No unresolved conflicts were produced in this run." | Set-Content -LiteralPath $note -Encoding utf8
+            $runLog = '.opencode/cascade-merge/reports/workflow-cascade-merge.log'
+            $conflictSignals = @()
+            if (Test-Path -LiteralPath $runLog) {
+              $conflictSignals = @(Select-String -Path $runLog -Pattern 'cascade-merge:merge-conflict=|cascade-merge:conflict-log=' -ErrorAction SilentlyContinue)
+            }
+
+            if (@($conflictSignals).Count -gt 0) {
+              $fallback = Join-Path $dir 'workflow-conflict-fallback.log'
+              $lines = @(
+                'Conflict details were detected in workflow output, but a standard conflicts-*.log file was not found.',
+                'Captured conflict lines:',
+                ''
+              ) + @($conflictSignals | ForEach-Object { [string]$_.Line })
+              $lines | Set-Content -LiteralPath $fallback -Encoding utf8
+            }
+            else {
+              $note = Join-Path $dir 'no-conflict-logs.txt'
+              $failedSummary = '.opencode/cascade-merge/reports/workflow-failure-summary.md'
+              if (Test-Path -LiteralPath $failedSummary) {
+                "No unresolved conflicts were produced before the run stopped. See workflow-failure-summary.md for the failure cause." | Set-Content -LiteralPath $note -Encoding utf8
+              }
+              else {
+                "No unresolved conflicts were produced in this run." | Set-Content -LiteralPath $note -Encoding utf8
+              }
+            }
           }
 
       - name: Upload cascade conflict logs artifact
