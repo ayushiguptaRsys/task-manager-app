@@ -202,6 +202,30 @@ function Format-SummaryCodeList {
     return (@($uniq) | ForEach-Object { '`' + $_.ToString() + '`' }) -join ', '
 }
 
+function Get-ResultBranchesByAction {
+    # Returns branch names for matching result actions, preserving insertion order.
+    param([string[]]$Actions)
+    if ($null -eq $script:state -or $null -eq $script:state.results) { return @() }
+
+    $actionSet = @{}
+    foreach ($action in @($Actions)) {
+        $actionText = [string]$action
+        if ([string]::IsNullOrWhiteSpace($actionText)) { continue }
+        $actionSet[$actionText] = $true
+    }
+    if ($actionSet.Count -eq 0) { return @() }
+
+    $branches = New-Object System.Collections.Generic.List[string]
+    foreach ($result in @($script:state.results)) {
+        $resultAction = [string]$result.action
+        if (-not $actionSet.ContainsKey($resultAction)) { continue }
+        $branch = [string]$result.branch
+        if ([string]::IsNullOrWhiteSpace($branch)) { continue }
+        [void]$branches.Add($branch)
+    }
+    return @($branches)
+}
+
 function Resolve-CascadeMergeFilePath {
     # Resolves a path relative to the cascade-merge home folder; rooted paths are returned unchanged.
     param([string]$Path)
@@ -211,6 +235,9 @@ function Resolve-CascadeMergeFilePath {
 }
 
 function Get-SyncSummaryMarkdown {
+    $upToDateBranches = @(Get-ResultBranchesByAction -Actions @('up-to-date'))
+    $skippedBranches = @(Get-ResultBranchesByAction -Actions @('skip', 'detached', 'excluded'))
+
     $lines = @(
         '## Cascade merge',
         ''
@@ -235,7 +262,8 @@ function Get-SyncSummaryMarkdown {
     }
     $lines += @(
         "- **Merged and pushed:** $(Format-SummaryCodeList @($script:state.updated))",
-        "- **Skipped (up to date / not found):** $(Format-SummaryCodeList @($script:state.skipped))",
+        "- **Up to date:** $(Format-SummaryCodeList $upToDateBranches)",
+        "- **Skipped:** $(Format-SummaryCodeList $skippedBranches)",
         "- **Conflicts:** $(Format-SummaryCodeList @($script:state.conflicts))",
         "- **Tests failed:** $(Format-SummaryCodeList @($script:state.testFails))",
         "- **Push failed:** $(Format-SummaryCodeList @($script:state.pushFails))",
@@ -4344,9 +4372,10 @@ try {
             if (Test-PRExcluded -PrNumber $prNum) {
                 Write-Log -Label 'pr-excluded' -Object @{ number = $prNum; head = $head; base = $base }
                 if (-not [string]::IsNullOrWhiteSpace($head)) {
-                    $reason = 'excluded by config excludePRs'
+                    $reason = "excluded by config excludePRs (PR #$prNum)"
+                    $sourceForReport = if (-not [string]::IsNullOrWhiteSpace($base)) { $base } else { 'config' }
                     [void]$script:state.skipped.Add($head)
-                    Add-BranchResult -Branch $head -Source 'config' -Action 'excluded' -Reason $reason
+                    Add-BranchResult -Branch $head -Source $sourceForReport -Action 'excluded' -Reason $reason
                 }
                 continue
             }
@@ -4355,8 +4384,9 @@ try {
                 $reason = Get-BranchExcludeReason -BranchName $head
                 if ([string]::IsNullOrWhiteSpace($reason)) { $reason = 'excluded by config' }
                 Write-Log -Label 'branch-excluded-in-pr' -Object @{ branch = $head; pr = $prNum; reason = $reason }
+                $sourceForReport = if (-not [string]::IsNullOrWhiteSpace($base)) { $base } else { 'config' }
                 [void]$script:state.skipped.Add($head)
-                Add-BranchResult -Branch $head -Source 'config' -Action 'excluded' -Reason $reason
+                Add-BranchResult -Branch $head -Source $sourceForReport -Action 'excluded' -Reason $reason
                 continue
             }
             if ($pr.isCrossRepository) {
@@ -4415,22 +4445,30 @@ try {
         # Honor excludePRs in prefix-only mode too: if an open PR number is excluded,
         # remove that PR head branch from prefix candidates before ancestry filtering.
         if ($script:excludePRs.Count -gt 0 -and $allOpenPrs.Count -gt 0) {
-            $excludedPrHeads = @(
+            $excludedPrPairs = @(
                 $allOpenPrs |
                     Where-Object { Test-PRExcluded -PrNumber ([int]$_.Number) } |
-                    ForEach-Object { [string]$_.HeadRefName } |
-                    Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
-                    Select-Object -Unique
+                    ForEach-Object {
+                        [pscustomobject]@{
+                            Number = [int]$_.Number
+                            Head   = [string]$_.HeadRefName
+                            Base   = [string]$_.BaseRefName
+                        }
+                    } |
+                    Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_.Head) }
             )
-            if ($excludedPrHeads.Count -gt 0) {
-                foreach ($excludedHead in $excludedPrHeads) {
+            if ($excludedPrPairs.Count -gt 0) {
+                foreach ($excludedPr in $excludedPrPairs) {
+                    $excludedHead = [string]$excludedPr.Head
                     if ($allPrefixMatches -notcontains $excludedHead) { continue }
-                    $reason = "excluded by config excludePRs"
+                    $reason = "excluded by config excludePRs (PR #$([int]$excludedPr.Number))"
+                    $sourceForReport = if (-not [string]::IsNullOrWhiteSpace([string]$excludedPr.Base)) { [string]$excludedPr.Base } else { 'config' }
                     Write-Host "cascade-merge:prefix-only-skipped=$excludedHead; reason=$reason"
-                    Write-Log -Label 'prefix-only-skip-excluded-pr' -Object @{ branch = $excludedHead; reason = $reason }
+                    Write-Log -Label 'prefix-only-skip-excluded-pr' -Object @{ branch = $excludedHead; base = [string]$excludedPr.Base; number = [int]$excludedPr.Number; reason = $reason }
                     [void]$script:state.skipped.Add($excludedHead)
-                    Add-BranchResult -Branch $excludedHead -Source 'config' -Action 'excluded' -Reason $reason
+                    Add-BranchResult -Branch $excludedHead -Source $sourceForReport -Action 'excluded' -Reason $reason
                 }
+                $excludedPrHeads = @($excludedPrPairs | ForEach-Object { [string]$_.Head } | Select-Object -Unique)
                 $allPrefixMatches = @($allPrefixMatches | Where-Object { $_ -notin $excludedPrHeads })
             }
         }

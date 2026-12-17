@@ -151,6 +151,7 @@ Use config keys:
 - `excludePRs`
 
 `excludePRs` skips open PR head branches for those PR numbers in every sync mode, including `prefix-only`, and reports them as `EXCLUDED` in Branch results.
+When the PR base is known, the Branch results row keeps that base as the source (`base -> head`) so both branches are visible in the report.
 Branches skipped by `exclude` or `excludePatterns` are reported in **Branch results** as `EXCLUDED`.
 
 ---
