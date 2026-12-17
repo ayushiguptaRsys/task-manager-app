@@ -17,6 +17,8 @@
   "reportDateWise": true,
   "email": {
     "enabled": true,
+    "defaultRecipient": "",
+    "sendSummaryReport": true,
     "cc": []
   }
 }
