@@ -157,11 +157,22 @@ jobs:
 
             $cfgFrom = ''
             $cfgHost = ''
+            $cfgDefaultRecipient = ''
             if ($cfg.email.PSObject.Properties.Name -contains 'from' -and -not [string]::IsNullOrWhiteSpace([string]$cfg.email.from)) {
               $cfgFrom = [string]$cfg.email.from
             }
             if ($cfg.email.PSObject.Properties.Name -contains 'smtpHost' -and -not [string]::IsNullOrWhiteSpace([string]$cfg.email.smtpHost)) {
               $cfgHost = [string]$cfg.email.smtpHost
+            }
+            if ($cfg.email.PSObject.Properties.Name -contains 'defaultRecipient' -and -not [string]::IsNullOrWhiteSpace([string]$cfg.email.defaultRecipient)) {
+              $cfgDefaultRecipient = [string]$cfg.email.defaultRecipient
+            }
+
+            if ([string]::IsNullOrWhiteSpace($cfgFrom) -and -not [string]::IsNullOrWhiteSpace($cfgDefaultRecipient)) {
+              $cfg.email.from = $cfgDefaultRecipient
+              $cfgFrom = $cfgDefaultRecipient
+              $configChanged = $true
+              Write-Host "Applied email.from from default recipient for workflow run."
             }
 
             $resolvedFrom = if (-not [string]::IsNullOrWhiteSpace($cfgFrom)) { $cfgFrom } else { [string]$env:CASCADE_MERGE_EMAIL_FROM }
