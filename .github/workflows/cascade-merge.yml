@@ -70,8 +70,28 @@ jobs:
             "run_id=$($previous.databaseId)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           }
 
-      - name: Download previous state artifact
+      - name: Check previous state artifact
+        id: previous-artifact
         if: steps.mode.outputs.mode != 'fresh' && steps.previous-run.outputs.run_id != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $runId = '${{ steps.previous-run.outputs.run_id }}'
+          $artifactName = 'cascade-merge-state'
+          $response = gh api "repos/${{ github.repository }}/actions/runs/$runId/artifacts?per_page=100" | ConvertFrom-Json
+          $matches = @($response.artifacts | Where-Object { $_.name -eq $artifactName -and -not $_.expired })
+          if ($matches.Count -gt 0) {
+            Write-Host "Found artifact '$artifactName' in run $runId."
+            "has_artifact=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+          else {
+            Write-Host "No usable '$artifactName' artifact found in run $runId; continuing without resume state."
+            "has_artifact=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+
+      - name: Download previous state artifact
+        if: steps.mode.outputs.mode != 'fresh' && steps.previous-run.outputs.run_id != '' && steps.previous-artifact.outputs.has_artifact == 'true'
         uses: actions/download-artifact@v4
         with:
           name: cascade-merge-state
@@ -80,7 +100,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Remove restored stale run lock
-        if: steps.mode.outputs.mode != 'fresh' && steps.previous-run.outputs.run_id != ''
+        if: steps.mode.outputs.mode != 'fresh' && steps.previous-run.outputs.run_id != '' && steps.previous-artifact.outputs.has_artifact == 'true'
         shell: pwsh
         run: |
           $lock = '.opencode/cascade-merge/state/run.lock'
