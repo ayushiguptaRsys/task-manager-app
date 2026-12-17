@@ -31,6 +31,7 @@ Merge the release branch and its direct child branch only.
 ## 2. Words used here
 
 Terms that must match the agent prompt are defined once in [`.opencode/agent/cascade-merge.md`](C:/Users/Ayushi.Gupta/task-manager-app/.opencode/agent/cascade-merge.md):
+
 - **Release branch**
 - **Conflict**
 
@@ -44,10 +45,10 @@ The canonical agent behavior is in [`.opencode/agent/cascade-merge.md`](C:/Users
 
 ### 3.1 Commands
 
-| If the person says | The agent runs | Behavior |
-| --- | --- | --- |
-| `run cascade-merge` | `powershell -NoProfile -ExecutionPolicy Bypass -File .opencode/cascade-merge/scripts/cascade-merge-supervised.ps1` | Continue an interrupted run when state exists; otherwise start a new run. |
-| `run cascade-merge fresh` | `powershell -NoProfile -ExecutionPolicy Bypass -File .opencode/cascade-merge/scripts/cascade-merge-supervised.ps1 -Fresh` | Clear saved run state, then process every branch from the beginning. |
+| If the person says        | The agent runs                                                                                                            | Behavior                                                                  |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `run cascade-merge`       | `powershell -NoProfile -ExecutionPolicy Bypass -File .opencode/cascade-merge/scripts/cascade-merge-supervised.ps1`        | Continue an interrupted run when state exists; otherwise start a new run. |
+| `run cascade-merge fresh` | `powershell -NoProfile -ExecutionPolicy Bypass -File .opencode/cascade-merge/scripts/cascade-merge-supervised.ps1 -Fresh` | Clear saved run state, then process every branch from the beginning.      |
 
 `run cascade-merge` handles both cases: if saved state exists it resumes, and if no saved state exists it starts a new run.
 
@@ -64,6 +65,7 @@ The command runs once, waits for completion, and reports output plus report/log 
 ### 3.4 Conflicts
 
 Conflict handling and definitions match the agent prompt:
+
 - unresolved conflicts keep the branch unchanged,
 - child branches of that branch are skipped,
 - unrelated branches continue.
@@ -71,6 +73,7 @@ Conflict handling and definitions match the agent prompt:
 ### 3.5 Failures and exit codes
 
 Failure markers and exit codes must match script output exactly:
+
 - `fatal=already-running` (exit `3`)
 - `fatal=prerequisites-missing` (exit `8`)
 - `fatal=pr-list-failed` (exit `1`)
@@ -81,6 +84,7 @@ Failure markers and exit codes must match script output exactly:
 ### 3.6 Reports
 
 When the run reaches report stage it can emit:
+
 - `cascade-merge:report=date-wise (...)`
 - `cascade-merge:report=local-file (...)`
 - `cascade-merge:report=creating-issue ...`
@@ -106,6 +110,7 @@ The agent changes [`.opencode/cascade-merge/config/cascade-merge.json`](C:/Users
 ### 5.1 When it runs
 
 Automatic GitHub runs are triggered by merged pull requests:
+
 - workflow trigger: `pull_request` with `types: [closed]`
 - job condition: `github.event.pull_request.merged == true`
 - manual runs remain available through `workflow_dispatch`.
@@ -125,6 +130,7 @@ For GitHub runs, `state/` and `reports/` are persisted as workflow artifacts. Re
 ## 6. How it finds branches
 
 Branch discovery uses `syncMode` from config:
+
 - `pr-only`
 - `prefix-only`
 - `both`
@@ -138,6 +144,7 @@ When ancestry inference is ambiguous (for example several branches at the same t
 ## 7. Branches you want to skip
 
 Use config keys:
+
 - `skipPrefixes`
 - `exclude`
 - `excludePatterns`
@@ -151,6 +158,7 @@ Branches skipped by `exclude` or `excludePatterns` are reported in **Branch resu
 ## 8. Conflicts
 
 When conflict is not safely auto-resolvable:
+
 - the branch is left unchanged,
 - child branches are skipped,
 - conflict details are written under `conflict-logs/`,
@@ -167,6 +175,7 @@ Branch-level issues (conflict, tests, push, unexpected branch error) mark the ru
 ### 9.2 The whole run stops
 
 The run stops before branch changes when:
+
 - prerequisites are missing (`fatal=prerequisites-missing`, exit `8`)
 - another run is active (`fatal=already-running`, exit `3`)
 - PR list cannot be loaded (`fatal=pr-list-failed`, exit `1`)
@@ -180,13 +189,13 @@ The run stops before branch changes when:
 
 ### 9.4 End codes
 
-| Code | Meaning |
-| --- | --- |
-| `0` | Success |
-| `1` | Crash or PR-list failure (`fatal=1` or `fatal=pr-list-failed`) |
-| `3` | Another run already active |
-| `7` | Run finished, but one or more branches failed |
-| `8` | Prerequisites missing |
+| Code | Meaning                                                        |
+| ---- | -------------------------------------------------------------- |
+| `0`  | Success                                                        |
+| `1`  | Crash or PR-list failure (`fatal=1` or `fatal=pr-list-failed`) |
+| `3`  | Another run already active                                     |
+| `7`  | Run finished, but one or more branches failed                  |
+| `8`  | Prerequisites missing                                          |
 
 The supervisor resumes unexpected crashes automatically. It retries exit `1` up to 3 attempts total. It does not retry exit `3` (another run is active or a test/merge timed out); ask it to resume later when ready.
 
@@ -208,6 +217,7 @@ Runs that reach report stage write report output according to report mode.
 Runs that exit early with code `3` or `8` do **not** write a report because they stop before report stage.
 
 Live progress is written to:
+
 - [`.opencode/cascade-merge/cascade-merge-live-summary.md`](C:/Users/Ayushi.Gupta/task-manager-app/.opencode/cascade-merge/cascade-merge-live-summary.md)
 
 When a run is resumed, the live summary keeps already finished branch outcomes from saved run state, then continues updating from there.
@@ -228,6 +238,7 @@ Cascade Merge does not post comments on pull requests. Run reports and configure
 ### 12.2 Recipient derivation and domain setting
 
 Recipient derivation order:
+
 1. explicit mapping from `email.recipients`
 2. commit-author email discovered from branch history (for PR creator / branch owner)
 3. default from `email.defaultRecipient`
@@ -246,7 +257,9 @@ Recipient derivation order:
 Config file: [`.opencode/cascade-merge/config/cascade-merge.json`](C:/Users/Ayushi.Gupta/task-manager-app/.opencode/cascade-merge/config/cascade-merge.json)
 
 Important keys include:
-- `mainBranch`, `releasePrefix`, `syncMode`, `targets`
+
+- `mainBranch`, `releasePrefix`, `syncMode`, `excludePRs`
+- optional `targets` (manual plan input for `pr-only`/`both`)
 - `testCommand`, `useTestCommand`, `testParallel`
 - `testTimeoutMinutes`, `mergeTimeoutMinutes`
 - `reportEnabled`, `reportDateWise`, `reportFile`
@@ -275,6 +288,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .opencode\cascade-merge\test
 ### 15.2 GitHub workflow verification
 
 Manual verification flow:
+
 1. Dispatch workflow with `mode=fresh` on a non-release test branch/repository target.
 2. Dispatch workflow with `mode=resume`.
 3. Confirm the second run downloads previous state artifact and continues.
