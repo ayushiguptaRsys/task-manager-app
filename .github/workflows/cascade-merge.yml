@@ -169,7 +169,12 @@ jobs:
             }
 
             if ([string]::IsNullOrWhiteSpace($cfgFrom) -and -not [string]::IsNullOrWhiteSpace($cfgDefaultRecipient)) {
-              $cfg.email.from = $cfgDefaultRecipient
+              if ($cfg.email.PSObject.Properties.Name -contains 'from') {
+                $cfg.email.from = $cfgDefaultRecipient
+              }
+              else {
+                $cfg.email | Add-Member -NotePropertyName 'from' -NotePropertyValue $cfgDefaultRecipient
+              }
               $cfgFrom = $cfgDefaultRecipient
               $configChanged = $true
               Write-Host "Applied email.from from default recipient for workflow run."
