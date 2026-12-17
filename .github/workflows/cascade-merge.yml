@@ -115,8 +115,13 @@ jobs:
             Write-Host "Removed restored lock file: $lock"
           }
 
-      - name: Ensure test prerequisites
+      - name: Ensure prerequisites
         shell: pwsh
+        env:
+          CASCADE_MERGE_SMTP_PASSWORD: ${{ secrets.CASCADE_MERGE_SMTP_PASSWORD }}
+          CASCADE_MERGE_EMAIL_FROM: ${{ vars.CASCADE_MERGE_EMAIL_FROM }}
+          CASCADE_MERGE_SMTP_HOST: ${{ vars.CASCADE_MERGE_SMTP_HOST }}
+          CASCADE_MERGE_DEFAULT_RECIPIENT: ${{ vars.CASCADE_MERGE_DEFAULT_RECIPIENT }}
         run: |
           $configPath = '.opencode/cascade-merge/config/cascade-merge.json'
           if (-not (Test-Path -LiteralPath $configPath)) {
@@ -131,6 +136,58 @@ jobs:
           if ($testsEnabled -and -not (Test-Path -LiteralPath 'package.json')) {
             Write-Host "::error::Tests are enabled in $configPath but package.json is missing at repository root."
             exit 1
+          }
+
+          $emailEnabled = $false
+          if ($cfg.PSObject.Properties.Name -contains 'email' -and $null -ne $cfg.email) {
+            if ($cfg.email.PSObject.Properties.Name -contains 'enabled') {
+              $emailEnabled = [bool]$cfg.email.enabled
+            }
+          }
+          if ($emailEnabled) {
+            $configChanged = $false
+            if ($cfg.email.PSObject.Properties.Name -contains 'defaultRecipient') {
+              $cfgDefault = [string]$cfg.email.defaultRecipient
+              if ([string]::IsNullOrWhiteSpace($cfgDefault) -and -not [string]::IsNullOrWhiteSpace([string]$env:CASCADE_MERGE_DEFAULT_RECIPIENT)) {
+                $cfg.email.defaultRecipient = [string]$env:CASCADE_MERGE_DEFAULT_RECIPIENT
+                $configChanged = $true
+                Write-Host "Applied workflow default recipient from CASCADE_MERGE_DEFAULT_RECIPIENT."
+              }
+            }
+
+            $cfgFrom = ''
+            $cfgHost = ''
+            $cfgDefaultRecipient = ''
+            if ($cfg.email.PSObject.Properties.Name -contains 'from' -and -not [string]::IsNullOrWhiteSpace([string]$cfg.email.from)) {
+              $cfgFrom = [string]$cfg.email.from
+            }
+            if ($cfg.email.PSObject.Properties.Name -contains 'smtpHost' -and -not [string]::IsNullOrWhiteSpace([string]$cfg.email.smtpHost)) {
+              $cfgHost = [string]$cfg.email.smtpHost
+            }
+            if ($cfg.email.PSObject.Properties.Name -contains 'defaultRecipient' -and -not [string]::IsNullOrWhiteSpace([string]$cfg.email.defaultRecipient)) {
+              $cfgDefaultRecipient = [string]$cfg.email.defaultRecipient
+            }
+
+            if ([string]::IsNullOrWhiteSpace($cfgFrom) -and -not [string]::IsNullOrWhiteSpace($cfgDefaultRecipient)) {
+              $cfg.email.from = $cfgDefaultRecipient
+              $cfgFrom = $cfgDefaultRecipient
+              $configChanged = $true
+              Write-Host "Applied email.from from default recipient for workflow run."
+            }
+
+            $resolvedFrom = if (-not [string]::IsNullOrWhiteSpace($cfgFrom)) { $cfgFrom } else { [string]$env:CASCADE_MERGE_EMAIL_FROM }
+            $resolvedHost = if (-not [string]::IsNullOrWhiteSpace($cfgHost)) { $cfgHost } else { [string]$env:CASCADE_MERGE_SMTP_HOST }
+
+            if ([string]::IsNullOrWhiteSpace($resolvedFrom)) {
+              Write-Host "::warning::Email is enabled but sender is missing. Set email.from in $configPath or repository variable CASCADE_MERGE_EMAIL_FROM. Email notifications may be skipped."
+            }
+            if ([string]::IsNullOrWhiteSpace($resolvedHost)) {
+              Write-Host "::warning::Email is enabled but SMTP host is missing. Set email.smtpHost in $configPath or repository variable CASCADE_MERGE_SMTP_HOST. Email notifications may be skipped."
+            }
+
+            if ($configChanged) {
+              $cfg | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $configPath -Encoding utf8
+            }
           }
 
       - name: Set up Node.js

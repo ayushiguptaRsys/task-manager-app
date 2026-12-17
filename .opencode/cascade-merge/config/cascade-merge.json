@@ -17,6 +17,8 @@
   "reportDateWise": true,
   "email": {
     "enabled": true,
+    "defaultRecipient": "ayushi.gupta@rsystems.com",
+    "sendSummaryReport": true,
     "cc": []
   }
 }
