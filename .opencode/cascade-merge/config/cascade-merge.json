@@ -1,0 +1,22 @@
+{
+  "testTimeoutMinutes": 30,
+  "testParallel": 4,
+  "mergeTimeoutMinutes": 10,
+  "testCommand": "npm run build",
+  "useTestCommand": true,
+  "syncMode": "prefix-only",
+  "exclude": [],
+  "excludePatterns": [],
+  "excludePRs": [],
+  "skipPrefixes": ["Backup"],
+  "mainBranch": "main",
+  "releasePrefix": "Release-*",
+  "reportEnabled": true,
+  "reportTitle": "Cascade Merge Report",
+  "reportFile": "cascade-merge-report.md",
+  "reportDateWise": true,
+  "email": {
+    "enabled": true,
+    "cc": []
+  }
+}
