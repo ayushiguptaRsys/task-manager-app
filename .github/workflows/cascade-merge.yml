@@ -242,3 +242,12 @@ jobs:
           path: .opencode/cascade-merge/reports/
           retention-days: 30
           if-no-files-found: warn
+
+      - name: Upload cascade conflict logs artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cascade-merge-conflict-logs
+          path: .opencode/cascade-merge/conflict-logs/
+          retention-days: 30
+          if-no-files-found: warn
