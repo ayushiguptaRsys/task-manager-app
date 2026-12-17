@@ -130,6 +130,8 @@ Branch discovery uses `syncMode` from config:
 - `both`
 
 Optional `targets` allows explicit branch lists for test runs.
+In `prefix-only`, a branch must match `releasePrefix` and be a child or grandchild of `mainBranch` in git ancestry.
+When ancestry inference is ambiguous (for example several branches at the same tip), `prefix-only` keeps branches where `mainBranch` is still an ancestor.
 
 ---
 
@@ -140,6 +142,9 @@ Use config keys:
 - `exclude`
 - `excludePatterns`
 - `excludePRs`
+
+`excludePRs` skips open PR head branches for those PR numbers in every sync mode, including `prefix-only`, and reports them as `EXCLUDED` in Branch results.
+Branches skipped by `exclude` or `excludePatterns` are reported in **Branch results** as `EXCLUDED`.
 
 ---
 

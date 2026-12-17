@@ -175,6 +175,7 @@ function Get-ResultKindLabel {
         'test-failed'        { return 'TEST-FAIL' }
         'push-failed'        { return 'PUSH-FAIL' }
         'error'              { return 'ERROR' }
+        'excluded'           { return 'EXCLUDED' }
         'up-to-date'         { return 'UP-TO-DATE' }
         'detached'           { return 'SKIPPED' }
         default              { return 'SKIPPED' }
@@ -245,10 +246,49 @@ function Get-SyncSummaryMarkdown {
     }
     if (@($script:state.results).Count -gt 0) {
         $rows = @()
+        $excludedGroups = @{}
+        $rowEntries = New-Object System.Collections.Generic.List[object]
         foreach ($r in $script:state.results) {
             $kind = Get-ResultKindLabel -Action $r.action
             $why = if ($r.reason) { " - $($r.reason)" } else { '' }
-            $rows += "- ``$kind`` `"$($r.source)`" -> `"$($r.branch)`"$why"
+            if ([string]$r.action -eq 'excluded') {
+                $sourceText = [string]$r.source
+                $reasonText = [string]$r.reason
+                $groupKey = "$sourceText|$reasonText"
+                if (-not $excludedGroups.ContainsKey($groupKey)) {
+                    $excludedGroups[$groupKey] = [pscustomobject]@{
+                        source   = $sourceText
+                        reason   = $reasonText
+                        branches = New-Object System.Collections.Generic.List[string]
+                    }
+                    [void]$rowEntries.Add([pscustomobject]@{ type = 'excluded'; key = $groupKey })
+                }
+                $group = $excludedGroups[$groupKey]
+                $branchText = [string]$r.branch
+                if (-not [string]::IsNullOrWhiteSpace($branchText) -and -not $group.branches.Contains($branchText)) {
+                    [void]$group.branches.Add($branchText)
+                }
+                continue
+            }
+
+            [void]$rowEntries.Add([pscustomobject]@{
+                type = 'single'
+                row  = "- ``$kind`` `"$($r.source)`" -> `"$($r.branch)`"$why"
+            })
+        }
+
+        foreach ($entry in $rowEntries) {
+            if ([string]$entry.type -eq 'single') {
+                $rows += [string]$entry.row
+                continue
+            }
+            if ([string]$entry.type -eq 'excluded') {
+                $group = $excludedGroups[[string]$entry.key]
+                if ($null -eq $group) { continue }
+                $branchList = @($group.branches | ForEach-Object { "`"$_`"" }) -join ', '
+                $groupReason = if ($group.reason) { " - $($group.reason)" } else { '' }
+                $rows += "- ``EXCLUDED`` `"$($group.source)`" -> $branchList$groupReason"
+            }
         }
         $lines += @('', '## Branch results', '', ($rows -join "`n"))
     }
@@ -724,6 +764,7 @@ function Test-SkipPrefix {
 
 function Test-BranchExcluded {
     param([string]$BranchName)
+    if ([string]::IsNullOrWhiteSpace($BranchName)) { return $false }
     # Check exact match in exclude list
     if (@($script:exclude) -contains $BranchName) {
         return $true
@@ -736,6 +777,21 @@ function Test-BranchExcluded {
         }
     }
     return $false
+}
+
+function Get-BranchExcludeReason {
+    param([string]$BranchName)
+    if ([string]::IsNullOrWhiteSpace($BranchName)) { return $null }
+    if (@($script:exclude) -contains $BranchName) {
+        return 'excluded by config exclude list'
+    }
+    foreach ($pattern in @($script:excludePatterns)) {
+        if ([string]::IsNullOrWhiteSpace($pattern)) { continue }
+        if ($BranchName -like $pattern) {
+            return "excluded by config excludePatterns ($pattern)"
+        }
+    }
+    return $null
 }
 
 function Test-PRExcluded {
@@ -1780,11 +1836,23 @@ function Get-AncestryChildMap {
     }
     if ([string]::IsNullOrWhiteSpace($workDir)) { return $map }
 
+    # Branches at the exact same tip must not become parent/child of each other.
+    $tipByName = @{}
+    foreach ($n in $names) {
+        $sha = @(Invoke-Git -ArgList @('rev-parse', "origin/$n") -Dir $workDir -MustSucceed $false | Select-Object -First 1)
+        if ($sha.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$sha[0])) {
+            $tipByName[[string]$n] = ([string]$sha[0]).Trim()
+        }
+    }
+
     # ancestry matrix, computed once: isAncestor["A|B"] = origin/A is an ancestor of origin/B
     $isAncestor = @{}
     foreach ($a in $names) {
         foreach ($b in $names) {
             if ($a -eq $b) { continue }
+            if ($tipByName.ContainsKey($a) -and $tipByName.ContainsKey($b) -and $tipByName[$a] -eq $tipByName[$b]) {
+                continue
+            }
             if (Test-IsAncestor -Dir $workDir -Ancestor $a -Descendant $b) {
                 $isAncestor["$a|$b"] = $true
             }
@@ -4275,11 +4343,20 @@ try {
             # Skip excluded PRs
             if (Test-PRExcluded -PrNumber $prNum) {
                 Write-Log -Label 'pr-excluded' -Object @{ number = $prNum; head = $head; base = $base }
+                if (-not [string]::IsNullOrWhiteSpace($head)) {
+                    $reason = 'excluded by config excludePRs'
+                    [void]$script:state.skipped.Add($head)
+                    Add-BranchResult -Branch $head -Source 'config' -Action 'excluded' -Reason $reason
+                }
                 continue
             }
             # Skip excluded branches
             if (Test-BranchExcluded -BranchName $head) {
-                Write-Log -Label 'branch-excluded-in-pr' -Object @{ branch = $head; pr = $prNum }
+                $reason = Get-BranchExcludeReason -BranchName $head
+                if ([string]::IsNullOrWhiteSpace($reason)) { $reason = 'excluded by config' }
+                Write-Log -Label 'branch-excluded-in-pr' -Object @{ branch = $head; pr = $prNum; reason = $reason }
+                [void]$script:state.skipped.Add($head)
+                Add-BranchResult -Branch $head -Source 'config' -Action 'excluded' -Reason $reason
                 continue
             }
             if ($pr.isCrossRepository) {
@@ -4317,75 +4394,105 @@ try {
     # Discover every branch matching the configured prefix. This raw list is used for
     # ancestry checks; it is not automatically the final set of standalone prefix branches.
     if ($mode -eq 'prefix-only' -or $mode -eq 'both') {
-        $allPrefixMatches = @($allBranches | Where-Object {
+        $prefixCandidates = @($allBranches | Where-Object {
             (Test-ReleasePrefix -Name $_) -and
-            (-not (Test-SkipPrefix -Name $_)) -and
-            (-not (Test-BranchExcluded -BranchName $_))
+            (-not (Test-SkipPrefix -Name $_))
         })
+        $excludedPrefixMatches = @($prefixCandidates | Where-Object { Test-BranchExcluded -BranchName $_ })
+        foreach ($excludedBranch in $excludedPrefixMatches) {
+            $reason = Get-BranchExcludeReason -BranchName $excludedBranch
+            if ([string]::IsNullOrWhiteSpace($reason)) { $reason = 'excluded by config' }
+            [void]$script:state.skipped.Add([string]$excludedBranch)
+            Add-BranchResult -Branch ([string]$excludedBranch) -Source 'config' -Action 'excluded' -Reason $reason
+        }
+        $allPrefixMatches = @($prefixCandidates | Where-Object { -not (Test-BranchExcluded -BranchName $_) })
         Write-Host "cascade-merge:prefix-discovery=$($allPrefixMatches.Count) branches match prefix '$($script:releasePrefix)'"
     }
 
-    # Any branch participating in an open PR is reserved for PR handling (or left alone
-    # if that PR is excluded); never reclassify it as a standalone prefix branch.
+    # In prefix-only mode, only branches matching releasePrefix that are attached to
+    # mainBranch as child/grandchild in git ancestry are considered.
     if ($mode -eq 'prefix-only') {
-        # Prefix-only must not sync any branch that participates in an open PR, even if
-        # that branch matches the prefix. Also exclude prefix descendants of such branches
-        # so a child is not accidentally reclassified as a standalone root.
-        # Base branches belong to this repository even when the PR head is in a fork.
-        # Include PR-linked remote branches when resolving ancestry,
-        # not just prefix branches. This also prevents a prefix child under a non-prefix
-        # PR branch from being incorrectly reclassified as an independent root.
-        $prLinkedAncestryBranches = @(
-            @($allOpenPrHeads) + @($allOpenPrBases)
-        ) | Where-Object {
-            -not [string]::IsNullOrWhiteSpace([string]$_) -and
-            ([string]$_ -ne $script:mainBranch) -and
-            ([string]$_ -in $allBranches)
-        } | Select-Object -Unique
-        $allPrefixAncestryInput = @(
-            @($allPrefixMatches) + @($prLinkedAncestryBranches)
-        ) | Select-Object -Unique
-
-        $allPrefixAncestry = @{}
-        if (@($allPrefixAncestryInput).Count -gt 1) {
-            $allPrefixAncestry = Get-AncestryChildMap -Branches $allPrefixAncestryInput
-        }
-
-        # Mark all PR-linked branches and descendants in the ancestry map. Only matching
-        # prefix branches are reported as skipped; non-prefix names are just ancestry anchors.
-        $blockedPrefixBranches = @{}
-        $queue = New-Object System.Collections.Queue
-        foreach ($branch in $prLinkedAncestryBranches) {
-            $branchName = [string]$branch
-            if (-not $blockedPrefixBranches.ContainsKey($branchName)) {
-                $blockedPrefixBranches[$branchName] = 'branch is head or base of an open PR'
-                $queue.Enqueue($branchName)
+        # Honor excludePRs in prefix-only mode too: if an open PR number is excluded,
+        # remove that PR head branch from prefix candidates before ancestry filtering.
+        if ($script:excludePRs.Count -gt 0 -and $allOpenPrs.Count -gt 0) {
+            $excludedPrHeads = @(
+                $allOpenPrs |
+                    Where-Object { Test-PRExcluded -PrNumber ([int]$_.Number) } |
+                    ForEach-Object { [string]$_.HeadRefName } |
+                    Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
+                    Select-Object -Unique
+            )
+            if ($excludedPrHeads.Count -gt 0) {
+                foreach ($excludedHead in $excludedPrHeads) {
+                    if ($allPrefixMatches -notcontains $excludedHead) { continue }
+                    $reason = "excluded by config excludePRs"
+                    Write-Host "cascade-merge:prefix-only-skipped=$excludedHead; reason=$reason"
+                    Write-Log -Label 'prefix-only-skip-excluded-pr' -Object @{ branch = $excludedHead; reason = $reason }
+                    [void]$script:state.skipped.Add($excludedHead)
+                    Add-BranchResult -Branch $excludedHead -Source 'config' -Action 'excluded' -Reason $reason
+                }
+                $allPrefixMatches = @($allPrefixMatches | Where-Object { $_ -notin $excludedPrHeads })
             }
         }
-        while ($queue.Count -gt 0) {
-            $parent = [string]$queue.Dequeue()
-            foreach ($child in @($allPrefixAncestry[$parent])) {
-                $childName = [string]$child
-                if (-not $blockedPrefixBranches.ContainsKey($childName)) {
-                    $blockedPrefixBranches[$childName] = "descendant of PR-linked branch '$parent'"
-                    $queue.Enqueue($childName)
+
+        $lineageInput = @(
+            @($allPrefixMatches) + @($script:mainBranch)
+        ) | Select-Object -Unique
+        $lineageMap = @{}
+        if (@($lineageInput).Count -gt 1) {
+            $lineageMap = Get-AncestryChildMap -Branches $lineageInput
+        }
+
+        $mainChildren = @()
+        if ($lineageMap.ContainsKey($script:mainBranch)) {
+            $mainChildren = @($lineageMap[$script:mainBranch] | ForEach-Object { [string]$_ } | Select-Object -Unique)
+        }
+
+        $mainGrandChildren = @()
+        foreach ($parent in $mainChildren) {
+            if (-not $lineageMap.ContainsKey($parent)) { continue }
+            $mainGrandChildren += @($lineageMap[$parent] | ForEach-Object { [string]$_ })
+        }
+        $mainGrandChildren = @($mainGrandChildren | Select-Object -Unique)
+
+        $eligiblePrefixBranches = @(
+            @($mainChildren) + @($mainGrandChildren)
+        ) | Select-Object -Unique
+        $eligibleLookup = @{}
+        foreach ($name in $eligiblePrefixBranches) { $eligibleLookup[[string]$name] = $true }
+
+        # If nearest-parent inference is ambiguous (for example several branches share
+        # the same tip as main), still accept branches that are in main's ancestry.
+        $lineageWorkDir = $script:syncRepoDir
+        if ([string]::IsNullOrWhiteSpace($lineageWorkDir)) {
+            try { $lineageWorkDir = Initialize-Workspace } catch { $lineageWorkDir = $null }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($lineageWorkDir)) {
+            foreach ($branch in $allPrefixMatches) {
+                $branchName = [string]$branch
+                if ($eligibleLookup.ContainsKey($branchName)) { continue }
+                if ($branchName -eq $script:mainBranch) { continue }
+                if (Test-IsAncestor -Dir $lineageWorkDir -Ancestor $script:mainBranch -Descendant $branchName) {
+                    $eligibleLookup[$branchName] = $true
+                    Write-Log -Label 'prefix-only-main-lineage-fallback' -Object @{ branch = $branchName; reason = "main is ancestor (nearest-parent inference ambiguous)" }
                 }
             }
         }
 
         foreach ($branch in $allPrefixMatches) {
             $branchName = [string]$branch
-            if (-not $blockedPrefixBranches.ContainsKey($branchName)) { continue }
-            $reason = [string]$blockedPrefixBranches[$branchName]
+            if ($eligibleLookup.ContainsKey($branchName)) { continue }
+            $reason = "not a child or grandchild of '$($script:mainBranch)' in git ancestry"
             Write-Host "cascade-merge:prefix-only-skipped=$branchName; reason=$reason"
-            Write-Log -Label 'prefix-only-skip-pr-tree' -Object @{ branch = $branchName; reason = $reason }
+            Write-Log -Label 'prefix-only-skip-main-lineage' -Object @{ branch = $branchName; reason = $reason }
             [void]$script:state.skipped.Add($branchName)
             Add-BranchResult -Branch $branchName -Source 'prefix' -Action 'skip' -Reason $reason
         }
+
         $prefixBasedReleases = @($allPrefixMatches | Where-Object {
-            -not $blockedPrefixBranches.ContainsKey([string]$_)
+            $eligibleLookup.ContainsKey([string]$_)
         })
-        Write-Host "cascade-merge:prefix-only-eligible=$($prefixBasedReleases.Count) standalone branch(es)"
+        Write-Host "cascade-merge:prefix-only-eligible=$($prefixBasedReleases.Count) child/grandchild branch(es)"
     }
     elseif ($mode -eq 'both') {
         # PR-related branches are handled by PR discovery. Do not re-add any branch
@@ -4538,10 +4645,10 @@ try {
 
     # --- manual targets override (testing / no-PR environments) ---------------
     # Manual targets remain supported for pr-only/both test runs. Prefix-only must
-    # use automatic discovery so a stale targets list cannot bypass PR exclusions.
+    # use automatic discovery so a stale targets list cannot bypass prefix/main-lineage discovery.
 
     if ($mode -eq 'prefix-only' -and @($script:targets).Count -gt 0) {
-        Write-Host "::warning::syncMode=prefix-only ignores config targets and uses prefix/PR-exclusion discovery instead."
+        Write-Host "::warning::syncMode=prefix-only ignores config targets and uses prefix + main-lineage discovery instead."
     }
 
     if (@($script:targets).Count -gt 0 -and $mode -ne 'prefix-only') {
@@ -4854,6 +4961,7 @@ try {
             'test-failed'        { 'TEST FAIL  ' }
             'push-failed'        { 'PUSH FAIL  ' }
             'error'              { 'ERROR      ' }
+            'excluded'           { 'EXCLUDED   ' }
             'up-to-date'         { 'UP TO DATE ' }
             'detached'           { 'SKIPPED    ' }
             default              { 'SKIPPED    ' }
