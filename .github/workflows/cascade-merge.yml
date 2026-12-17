@@ -243,6 +243,18 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
+      - name: Prepare cascade conflict logs artifact
+        if: always()
+        shell: pwsh
+        run: |
+          $dir = '.opencode/cascade-merge/conflict-logs'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $hasConflictLog = $null -ne (Get-ChildItem -LiteralPath $dir -Recurse -File -Filter 'conflicts-*.log' -ErrorAction SilentlyContinue | Select-Object -First 1)
+          if (-not $hasConflictLog) {
+            $note = Join-Path $dir 'no-conflict-logs.txt'
+            "No unresolved conflicts were produced in this run." | Set-Content -LiteralPath $note -Encoding utf8
+          }
+
       - name: Upload cascade conflict logs artifact
         if: always()
         uses: actions/upload-artifact@v4
