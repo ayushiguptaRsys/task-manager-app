@@ -179,12 +179,10 @@ jobs:
             $resolvedHost = if (-not [string]::IsNullOrWhiteSpace($cfgHost)) { $cfgHost } else { [string]$env:CASCADE_MERGE_SMTP_HOST }
 
             if ([string]::IsNullOrWhiteSpace($resolvedFrom)) {
-              Write-Host "::error::Email is enabled but sender is missing. Set email.from in $configPath or repository variable CASCADE_MERGE_EMAIL_FROM."
-              exit 1
+              Write-Host "::warning::Email is enabled but sender is missing. Set email.from in $configPath or repository variable CASCADE_MERGE_EMAIL_FROM. Email notifications may be skipped."
             }
             if ([string]::IsNullOrWhiteSpace($resolvedHost)) {
-              Write-Host "::error::Email is enabled but SMTP host is missing. Set email.smtpHost in $configPath or repository variable CASCADE_MERGE_SMTP_HOST."
-              exit 1
+              Write-Host "::warning::Email is enabled but SMTP host is missing. Set email.smtpHost in $configPath or repository variable CASCADE_MERGE_SMTP_HOST. Email notifications may be skipped."
             }
 
             if ($configChanged) {
