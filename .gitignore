@@ -22,3 +22,8 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# cascade-merge runtime files
+.opencode/cascade-merge/state/
+.opencode/cascade-merge/reports/
+.opencode/cascade-merge/conflict-logs/
