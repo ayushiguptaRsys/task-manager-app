@@ -4,14 +4,24 @@
   "mergeTimeoutMinutes": 10,
   "testCommand": "npm run build",
   "useTestCommand": true,
-  "syncMode": "both",
-  "exclude": [],
-  "excludePatterns": [],
+  "syncMode": "prefix-only",
+  "exclude": [
+    "Release-MainTaskList",
+    "Release-MainSettings",
+    "Release-MainCalendar",
+    "Release-MainDashboard",
+    "Release-MainDashboardList",
+    "Release-MainCode",
+    "Release-MainTask"
+  ],
+  "excludePatterns": [
+    "Release-",
+    "Release-*[!A-Za-z]*"
+  ],
   "excludePRs": [],
   "skipPrefixes": ["Backup"],
   "mainBranch": "main",
   "releasePrefix": "Release-*",
-  "targets": [],
   "reportEnabled": true,
   "reportTitle": "Cascade Merge Report",
   "reportFile": "cascade-merge-report.md",

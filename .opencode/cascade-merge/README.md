@@ -129,7 +129,8 @@ Branch discovery uses `syncMode` from config:
 - `prefix-only`
 - `both`
 
-Optional `targets` allows explicit branch lists for test runs.
+Optional `targets` allows explicit branch lists for test runs in `pr-only` and `both` modes.
+In `prefix-only`, `targets` is ignored and automatic prefix discovery is used.
 
 ---
 
@@ -241,7 +242,8 @@ Recipient derivation order:
 Config file: [`.opencode/cascade-merge/config/cascade-merge.json`](C:/Users/Ayushi.Gupta/task-manager-app/.opencode/cascade-merge/config/cascade-merge.json)
 
 Important keys include:
-- `mainBranch`, `releasePrefix`, `syncMode`, `targets`
+- `mainBranch`, `releasePrefix`, `syncMode`, `excludePRs`
+- optional `targets` (manual plan input for `pr-only`/`both`)
 - `testCommand`, `useTestCommand`, `testParallel`
 - `testTimeoutMinutes`, `mergeTimeoutMinutes`
 - `reportEnabled`, `reportDateWise`, `reportFile`
