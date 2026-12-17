@@ -2584,6 +2584,9 @@ function Get-ConflictRecipient {
     if ($script:emailDefaultRecipient) {
         $candidates.Add([string]$script:emailDefaultRecipient)
     }
+    if ($script:emailFrom) {
+        $candidates.Add([string]$script:emailFrom)
+    }
 
     foreach ($candidate in $candidates) {
         if (Test-EmailAddress $candidate) {
@@ -2605,9 +2608,13 @@ function Get-RunnerEmail {
             if (Test-EmailAddress $mapped) { return $mapped.Trim() }
         }
         if (Test-EmailAddress $script:emailDefaultRecipient) { return $script:emailDefaultRecipient.Trim() }
+        if (Test-EmailAddress $script:emailFrom) { return $script:emailFrom.Trim() }
         return $null
     }
-    return (Get-GitConfiguredEmail)
+    $gitEmail = Get-GitConfiguredEmail
+    if (Test-EmailAddress $gitEmail) { return $gitEmail }
+    if (Test-EmailAddress $script:emailFrom) { return $script:emailFrom.Trim() }
+    return $null
 }
 
 function Test-OutlookAvailable {
@@ -2939,6 +2946,10 @@ function Send-SummaryEmail {
     if ((Test-EmailAddress $runner) -and -not $seen.ContainsKey($runner.Trim().ToLower())) {
         $seen[$runner.Trim().ToLower()] = $true
         $recipients.Add($runner.Trim())
+    }
+    if ((Test-EmailAddress $script:emailFrom) -and -not $seen.ContainsKey($script:emailFrom.Trim().ToLower())) {
+        $seen[$script:emailFrom.Trim().ToLower()] = $true
+        $recipients.Add($script:emailFrom.Trim())
     }
     $ccRecipients = @(Get-EmailCcRecipients)
 

@@ -243,6 +243,7 @@ Recipient derivation order:
 1. explicit mapping from `email.recipients`
 2. commit-author email discovered from branch history (for PR creator / branch owner)
 3. default from `email.defaultRecipient`
+4. sender fallback from `email.from` / `CASCADE_MERGE_EMAIL_FROM` (ensures a deliverable address)
 
 `email.domain` is still used for sender/domain settings, but recipient usernames are not auto-expanded to `<github-login>@<domain>`.
 
@@ -250,6 +251,9 @@ Recipient derivation order:
 
 - Local run: Outlook path (when available)
 - GitHub run: SMTP using repository secret/variable settings
+
+For GitHub workflow runs, set repository variable `CASCADE_MERGE_DEFAULT_RECIPIENT` so summary/conflict emails always include your mailbox even when `email.defaultRecipient` is empty in config.
+If `email.from` is empty in workflow mode, the workflow uses the resolved default recipient as `email.from` before running the script.
 
 ---
 
