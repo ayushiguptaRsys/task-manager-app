@@ -231,6 +231,7 @@ When a run is resumed, the live summary keeps already finished branch outcomes f
 
 - conflict email (per unresolved conflict)
 - summary email (end of run)
+- conflict and summary recipients automatically include the workflow runner, PR owners, and branch owners for the branches handled in the run
 
 Email configuration warnings are not branch-merge failures.
 
@@ -241,9 +242,10 @@ Cascade Merge does not post comments on pull requests. Run reports and configure
 Recipient derivation order:
 
 1. explicit mapping from `email.recipients`
-2. commit-author email discovered from branch history (for PR creator / branch owner)
-3. default from `email.defaultRecipient`
-4. sender fallback from `email.from` / `CASCADE_MERGE_EMAIL_FROM` (ensures a deliverable address)
+2. PR author fallback as `<github-login>@users.noreply.github.com`
+3. commit-author email discovered from branch history (for PR creator / branch owner)
+4. default from `email.defaultRecipient`
+5. sender fallback from `email.from` / `CASCADE_MERGE_EMAIL_FROM` (ensures a deliverable address)
 
 `email.domain` is still used for sender/domain settings, but recipient usernames are not auto-expanded to `<github-login>@<domain>`.
 

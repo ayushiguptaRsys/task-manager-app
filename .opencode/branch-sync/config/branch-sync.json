@@ -13,7 +13,7 @@
   "syncMode": "pr-only",
   "exclude": [],
   "excludePatterns": [],
-  "excludePRs": [],
+  "excludePRs": ["9"],
   "skipPrefixes": ["Backup"],
   "mainBranch": "main",
   "releasePrefix": "",
