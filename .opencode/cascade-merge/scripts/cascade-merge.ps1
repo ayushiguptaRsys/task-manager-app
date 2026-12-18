@@ -2513,13 +2513,14 @@ function Resolve-EmailDynamicSettings {
     }
 }
 
-function Get-ConflictRecipient {
+function Get-RecipientCandidates {
     # Recipient lookup order (PR/branch author first, then fallbacks):
     #   1. email.recipients[<branch>]       (person's explicit override)
     #   2. email.recipients[<github login>] (the PR author / branch owner)
-    #   3. earliest commit author unique to origin/<branch> (no PR: approximates creator)
-    #   4. last commit author of origin/<branch> (skips bot addresses)
-    #   5. email.defaultRecipient (guarantees a recipient when configured)
+    #   3. <github login>@users.noreply.github.com (automatic PR-author fallback)
+    #   4. earliest commit author unique to origin/<branch> (no PR: approximates creator)
+    #   5. last commit author of origin/<branch> (skips bot addresses)
+    #   6. email.defaultRecipient (guarantees a recipient when configured)
     # GitHub does not record the literal branch creator, so the PR author is the
     # best stable identity; a branch with no PR falls back to the person who made
     # its first unique commit, then to the last commit author.
@@ -2532,12 +2533,15 @@ function Get-ConflictRecipient {
     $login = [string]$Node.AuthorLogin
 
     if ($script:emailRecipients -and $script:emailRecipients.Count -gt 0) {
-        foreach ($key in @($Branch, $login)) {
-            if ([string]::IsNullOrWhiteSpace($key)) { continue }
-            if ($script:emailRecipients.ContainsKey($key)) {
-                $candidates.Add([string]$script:emailRecipients[$key])
-            }
+        if (-not [string]::IsNullOrWhiteSpace($Branch) -and $script:emailRecipients.ContainsKey($Branch)) {
+            $candidates.Add([string]$script:emailRecipients[$Branch])
         }
+        if (-not [string]::IsNullOrWhiteSpace($login) -and $script:emailRecipients.ContainsKey($login)) {
+            $candidates.Add([string]$script:emailRecipients[$login])
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($login) -and $login -notmatch '\[bot\]$') {
+        $candidates.Add(("{0}@users.noreply.github.com" -f $login.Trim().ToLower()))
     }
 
     $repo = [string]$script:syncRepoDir
@@ -2588,6 +2592,15 @@ function Get-ConflictRecipient {
         $candidates.Add([string]$script:emailFrom)
     }
 
+    return @($candidates)
+}
+
+function Get-ConflictRecipient {
+    param(
+        [hashtable]$Node,
+        [string]$Branch
+    )
+    $candidates = @(Get-RecipientCandidates -Node $Node -Branch $Branch)
     foreach ($candidate in $candidates) {
         if (Test-EmailAddress $candidate) {
             return $candidate.Trim()
@@ -2793,7 +2806,8 @@ function Get-SummaryAttachments {
 }
 
 function Send-ConflictEmail {
-    # Emails the developer and the person running the tool about a conflict, once per source/branch pair.
+    # Emails all relevant people (workflow runner, PR owners, branch owners) about a conflict,
+    # once per source/branch pair.
     param(
         [hashtable]$Node,
         [string]$Source,
@@ -2811,13 +2825,38 @@ function Send-ConflictEmail {
         return
     }
 
-    $developer = Get-ConflictRecipient -Node $Node -Branch $Branch
-    $runner = Get-RunnerEmail
     $toList = New-Object System.Collections.Generic.List[string]
-    foreach ($address in @($developer, $runner)) {
-        if (-not (Test-EmailAddress $address)) { continue }
-        $address = $address.Trim()
-        if (@($toList | Where-Object { $_ -ieq $address }).Count -eq 0) { $toList.Add($address) }
+    $branchesForEmail = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($Branch)) { $branchesForEmail.Add($Branch) }
+    $sourceLooksLikeBranch = -not [string]::IsNullOrWhiteSpace($Source) -and
+        $Source -ne $script:mainBranch -and
+        $Source -notin @('config', 'prefix')
+    if ($sourceLooksLikeBranch -and @($branchesForEmail | Where-Object { $_ -eq $Source }).Count -eq 0) {
+        $branchesForEmail.Add($Source)
+    }
+
+    foreach ($emailBranch in @($branchesForEmail)) {
+        $authorLogin = ''
+        if ($emailBranch -eq $Branch -and $Node -and -not [string]::IsNullOrWhiteSpace([string]$Node.AuthorLogin)) {
+            $authorLogin = [string]$Node.AuthorLogin
+        }
+        elseif ($script:branchAuthors -and $script:branchAuthors.ContainsKey($emailBranch)) {
+            $authorLogin = [string]$script:branchAuthors[$emailBranch]
+        }
+
+        $candidates = @(Get-RecipientCandidates -Node @{ AuthorLogin = $authorLogin } -Branch $emailBranch)
+        foreach ($address in $candidates) {
+            if (-not (Test-EmailAddress $address)) { continue }
+            $trimmed = $address.Trim()
+            if (@($toList | Where-Object { $_ -ieq $trimmed }).Count -eq 0) { $toList.Add($trimmed) }
+            if (-not $script:summaryRecipients.Contains($trimmed)) { $script:summaryRecipients.Add($trimmed) }
+        }
+    }
+
+    $runner = Get-RunnerEmail
+    if (Test-EmailAddress $runner) {
+        $runner = $runner.Trim()
+        if (@($toList | Where-Object { $_ -ieq $runner }).Count -eq 0) { $toList.Add($runner) }
     }
     if ($toList.Count -eq 0) {
         Write-Host "::warning::no recipient for conflict email ($Source -> $Branch); set email.recipients or email.defaultRecipient"
@@ -2825,8 +2864,6 @@ function Send-ConflictEmail {
         return
     }
     $to = $toList -join ', '
-    # Remember the developer so the run-summary email reaches the same person.
-    if ($developer -and -not $script:summaryRecipients.Contains($developer)) { $script:summaryRecipients.Add($developer) }
 
     $subject = '{0} Conflict: {1} -> {2}' -f $script:emailSubjectPrefix, $Source, $Branch
     $logPath = [string](Get-ConflictLogPath)
@@ -2929,13 +2966,28 @@ function Send-SummaryEmail {
     }
     foreach ($result in @($script:state.results)) {
         if (@('updated', 'conflict', 'test-failed', 'push-failed', 'error') -notcontains [string]$result.action) { continue }
-        $branchName = [string]$result.branch
-        $authorLogin = ''
-        if ($script:branchAuthors -and $script:branchAuthors.ContainsKey($branchName)) { $authorLogin = [string]$script:branchAuthors[$branchName] }
-        $candidate = Get-ConflictRecipient -Node @{ AuthorLogin = $authorLogin } -Branch $branchName
-        if ((Test-EmailAddress $candidate) -and -not $seen.ContainsKey($candidate.ToLower())) {
-            $seen[$candidate.ToLower()] = $true
-            $recipients.Add($candidate.Trim())
+        $branchesForEmail = New-Object System.Collections.Generic.List[string]
+        $targetBranch = [string]$result.branch
+        $sourceBranch = [string]$result.source
+        if (-not [string]::IsNullOrWhiteSpace($targetBranch)) { $branchesForEmail.Add($targetBranch) }
+        $sourceLooksLikeBranch = -not [string]::IsNullOrWhiteSpace($sourceBranch) -and
+            $sourceBranch -ne $script:mainBranch -and
+            $sourceBranch -notin @('config', 'prefix')
+        if ($sourceLooksLikeBranch -and @($branchesForEmail | Where-Object { $_ -eq $sourceBranch }).Count -eq 0) {
+            $branchesForEmail.Add($sourceBranch)
+        }
+
+        foreach ($emailBranch in @($branchesForEmail)) {
+            $authorLogin = ''
+            if ($script:branchAuthors -and $script:branchAuthors.ContainsKey($emailBranch)) { $authorLogin = [string]$script:branchAuthors[$emailBranch] }
+            $candidates = @(Get-RecipientCandidates -Node @{ AuthorLogin = $authorLogin } -Branch $emailBranch)
+            foreach ($candidate in $candidates) {
+                if (-not (Test-EmailAddress $candidate)) { continue }
+                $key = $candidate.Trim().ToLower()
+                if ($seen.ContainsKey($key)) { continue }
+                $seen[$key] = $true
+                $recipients.Add($candidate.Trim())
+            }
         }
     }
     if ((Test-EmailAddress $script:emailDefaultRecipient) -and -not $seen.ContainsKey($script:emailDefaultRecipient.ToLower())) {
