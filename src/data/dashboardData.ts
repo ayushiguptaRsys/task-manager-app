@@ -7,7 +7,7 @@ export type DashboardTask = {
   id: number;
   title: string;
   owner: string;
-  status: "In progress" | "Pending" | "Completed";
+  status: "In progress" | "Pending" | "Completed" | "Overdue";
   dueDate: string;
 };
 
