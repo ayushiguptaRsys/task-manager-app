@@ -261,6 +261,9 @@ function Get-SyncSummaryMarkdown {
     if ($script:resuming) {
         $lines += '- **Resumed:** this run continued an interrupted run; work that was already finished was reused.'
     }
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:mainSha)) {
+        $lines += "- **Default-branch source commit:** ``$($script:mainSha)``"
+    }
     $lines += @(
         "- **Merged and pushed:** $(Format-SummaryCodeList @($script:state.updated))",
         "- **Up to date:** $(Format-SummaryCodeList $upToDateBranches)",
@@ -300,9 +303,21 @@ function Get-SyncSummaryMarkdown {
                 continue
             }
 
+            $commitDetails = New-Object System.Collections.Generic.List[string]
+            $sourceSha = [string]$r.sourceSha
+            $mergeSha = [string]$r.mergeSha
+            if (-not [string]::IsNullOrWhiteSpace($sourceSha)) {
+                if ($sourceSha.Length -gt 12) { $sourceSha = $sourceSha.Substring(0, 12) }
+                $commitDetails.Add("source SHA $sourceSha")
+            }
+            if (-not [string]::IsNullOrWhiteSpace($mergeSha)) {
+                if ($mergeSha.Length -gt 12) { $mergeSha = $mergeSha.Substring(0, 12) }
+                $commitDetails.Add("merge SHA $mergeSha")
+            }
+            $commitText = if ($commitDetails.Count -gt 0) { " [$(($commitDetails.ToArray()) -join '; ')]" } else { '' }
             [void]$rowEntries.Add([pscustomobject]@{
                 type = 'single'
-                row  = "- ``$kind`` `"$($r.source)`" -> `"$($r.branch)`"$why"
+                row  = "- ``$kind`` `"$($r.source)`" -> `"$($r.branch)`"$why$commitText"
             })
         }
 
@@ -320,6 +335,9 @@ function Get-SyncSummaryMarkdown {
             }
         }
         $lines += @('', '## Branch results', '', ($rows -join "`n"))
+    }
+    else {
+        $lines += @('', '## Branch results', '', 'No eligible branches needed an update in this run.')
     }
     $failDetails = @()
     foreach ($c in $script:state.conflictDetails) {
@@ -392,9 +410,11 @@ function Add-BranchResult {
         [string]$Branch,
         [string]$Source,
         [string]$Action,
-        [string]$Reason = ''
+        [string]$Reason = '',
+        [string]$SourceSha = '',
+        [string]$MergeSha = ''
     )
-    Upsert-BranchResult -Branch $Branch -Source $Source -Action $Action -Reason $Reason
+    Upsert-BranchResult -Branch $Branch -Source $Source -Action $Action -Reason $Reason -SourceSha $SourceSha -MergeSha $MergeSha
     Write-LiveSyncSummary
     if ($script:pauseBetweenBranchesSec -gt 0) {
         Write-Host ("cascade-merge:pause={0}s before the next branch" -f $script:pauseBetweenBranchesSec)
@@ -407,21 +427,31 @@ function Upsert-BranchResult {
         [string]$Branch,
         [string]$Source,
         [string]$Action,
-        [string]$Reason = ''
+        [string]$Reason = '',
+        [string]$SourceSha = '',
+        [string]$MergeSha = ''
     )
-    $entry = [pscustomobject]@{
-        branch = $Branch
-        source = $Source
-        action = $Action
-        reason = $Reason
-    }
     $existingIndex = -1
+    $existing = $null
     for ($i = 0; $i -lt $script:state.results.Count; $i++) {
         $r = $script:state.results[$i]
         if ([string]$r.branch -eq $Branch -and [string]$r.source -eq $Source) {
             $existingIndex = $i
+            $existing = $r
             break
         }
+    }
+    if ($existing -and [string]$existing.action -eq $Action) {
+        if ([string]::IsNullOrWhiteSpace($SourceSha)) { $SourceSha = [string]$existing.sourceSha }
+        if ([string]::IsNullOrWhiteSpace($MergeSha)) { $MergeSha = [string]$existing.mergeSha }
+    }
+    $entry = [pscustomobject]@{
+        branch    = $Branch
+        source    = $Source
+        action    = $Action
+        reason    = $Reason
+        sourceSha = $SourceSha
+        mergeSha  = $MergeSha
     }
     if ($existingIndex -ge 0) { $script:state.results[$existingIndex] = $entry }
     else { [void]$script:state.results.Add($entry) }
@@ -2384,7 +2414,9 @@ function Register-MergeConflict {
             reason  = $Reason
         })
     Write-Host "::warning::$Reason"
-    Add-BranchResult -Branch $Branch -Source $Source -Action 'conflict' -Reason $Reason
+    $nodeState = Get-NodeState -Branch $Branch
+    $sourceSha = if ($nodeState) { [string]$nodeState.sourceSha } else { '' }
+    Add-BranchResult -Branch $Branch -Source $Source -Action 'conflict' -Reason $Reason -SourceSha $sourceSha
     try {
         Send-ConflictEmail -Node $Node -Source $Source -Branch $Branch -Files $Files -Reason $Reason -Details $Details
     }
@@ -2900,6 +2932,12 @@ function Send-ConflictEmail {
         }
     }
 
+    $triggeredPrOwner = Get-TriggeredPrOwnerEmail
+    if (Test-EmailAddress $triggeredPrOwner) {
+        $triggeredPrOwner = $triggeredPrOwner.Trim()
+        if (@($toList | Where-Object { $_ -ieq $triggeredPrOwner }).Count -eq 0) { $toList.Add($triggeredPrOwner) }
+    }
+
     $runner = Get-RunnerEmail
     if (Test-EmailAddress $runner) {
         $runner = $runner.Trim()
@@ -2993,8 +3031,7 @@ function Send-SummaryEmail {
         @($script:state.errors).Count -gt 0 -or
         @($script:state.pushFails).Count -gt 0
     if (-not $hasResults) {
-        Write-Log -Label 'email-summary-skipped-empty' -Object @{ reason = 'no branches were handled' }
-        return
+        Write-Log -Label 'email-summary-no-branch-results' -Object @{ reason = 'no branches were handled' }
     }
 
     $sentKey = "$($script:runId)|$($script:liveSummaryStatus)"
@@ -3065,7 +3102,8 @@ function Send-SummaryEmail {
 
     $statusText = if ($hasFailures) { 'finished with failures' } else { 'finished successfully' }
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm') + ' UTC'
-    $subject = '{0} Run summary ({1}): {2}' -f $script:emailSubjectPrefix, $statusText, $stamp
+    $subjectKind = if ($hasFailures) { 'FAILURE NOTIFICATION' } else { 'SUCCESS SUMMARY' }
+    $subject = '{0} {1} ({2}): {3}' -f $script:emailSubjectPrefix, $subjectKind, $statusText, $stamp
 
     $lines = @(
         'Hello,',
@@ -3075,6 +3113,9 @@ function Send-SummaryEmail {
         (Get-SyncSummaryMarkdown),
         ''
     )
+    if (-not $hasResults) {
+        $lines += @('No eligible branches were processed in this run.', '')
+    }
     if ($ReportPath -and (Test-Path -LiteralPath $ReportPath)) {
         $lines += @("The full run report is attached ($ReportPath).", '')
     }
@@ -3626,7 +3667,10 @@ function Set-BranchTestFailed {
     }
     $script:lastTestOutput = $null
     Write-Host "::error::tests failed on $branch; not pushed"
-    Add-BranchResult -Branch $branch -Source $source -Action 'test-failed' -Reason 'tests failed - branch not pushed'
+    $nodeState = Get-NodeState -Branch $branch
+    $sourceSha = if ($nodeState) { [string]$nodeState.sourceSha } else { '' }
+    $mergeSha = if ($nodeState) { [string]$nodeState.mergeCommit } else { '' }
+    Add-BranchResult -Branch $branch -Source $source -Action 'test-failed' -Reason 'tests failed - branch not pushed' -SourceSha $sourceSha -MergeSha $mergeSha
     Set-NodeState -Branch $branch -Fields @{ phase = 'test-failed' }
 }
 
@@ -3636,6 +3680,8 @@ function Publish-MergedBranch {
     $branch = $Node.Branch
     $source = $Node.Source
     $headSha = $HeadSha
+    $nodeState = Get-NodeState -Branch $branch
+    $sourceSha = if ($nodeState) { [string]$nodeState.sourceSha } else { '' }
     if ($null -eq $PartialFiles) { $PartialFiles = @() }
     Test-CrashPoint "after-test:$branch"
     Test-CrashPoint "before-push:$branch"
@@ -3650,7 +3696,7 @@ function Publish-MergedBranch {
         [void]$script:state.pushFails.Add($branch)
         [void]$script:state.pushFailDetails.Add(@{ source = $source; branch = $branch; output = $pushErr })
         Write-Host "::error::push rejected for $branch (possibly branch protection); left unchanged"
-        Add-BranchResult -Branch $branch -Source $source -Action 'push-failed' -Reason 'push rejected (branch protection or remote moved)'
+        Add-BranchResult -Branch $branch -Source $source -Action 'push-failed' -Reason 'push rejected (branch protection or remote moved)' -SourceSha $sourceSha -MergeSha $headSha
         return $false
     }
     # Crash window on purpose: pushed, but not yet recorded. A resume must cope (the branch then
@@ -3661,7 +3707,7 @@ function Publish-MergedBranch {
     [void]$script:state.updated.Add($branch)
     Write-Log -Label 'updated' -Object @{ branch = $branch; source = $source; partial = @($PartialFiles) }
     $pushReason = 'merged and pushed to remote'
-    Add-BranchResult -Branch $branch -Source $source -Action 'updated' -Reason $pushReason
+    Add-BranchResult -Branch $branch -Source $source -Action 'updated' -Reason $pushReason -SourceSha $sourceSha -MergeSha $headSha
     return $true
 }
 
@@ -3764,7 +3810,10 @@ function Register-BranchError {
     Write-Log -Label 'branch-error' -Object @{ branch = $branch; source = $source; message = $msg }
     [void]$script:state.errors.Add("$source -> $branch")
     [void]$script:state.errorDetails.Add(@{ source = $source; branch = $branch; message = $msg })
-    Add-BranchResult -Branch $branch -Source $source -Action 'error' -Reason "unexpected error: $msg"
+    $nodeState = Get-NodeState -Branch $branch
+    $sourceSha = if ($nodeState) { [string]$nodeState.sourceSha } else { '' }
+    $mergeSha = if ($nodeState) { [string]$nodeState.mergeCommit } else { '' }
+    Add-BranchResult -Branch $branch -Source $source -Action 'error' -Reason "unexpected error: $msg" -SourceSha $sourceSha -MergeSha $mergeSha
     try { Set-NodeState -Branch $branch -Fields @{ phase = 'error'; wtPath = '' } } catch { }
 }
 
@@ -4252,7 +4301,7 @@ try {
             testsFailed     = @($script:state.testFails)
             pushFailed      = @($script:state.pushFails)
             errors          = @($script:state.errors)
-            results         = @($script:state.results | ForEach-Object { [ordered]@{ branch = $_.branch; source = $_.source; action = $_.action; reason = $_.reason } })
+            results         = @($script:state.results | ForEach-Object { [ordered]@{ branch = $_.branch; source = $_.source; action = $_.action; reason = $_.reason; sourceSha = $_.sourceSha; mergeSha = $_.mergeSha } })
             emails          = [ordered]@{ sent = $script:emailsSent; failed = $script:emailsFailed }
             report          = $report
         })
