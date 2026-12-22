@@ -122,6 +122,7 @@ jobs:
           CASCADE_MERGE_EMAIL_FROM: ${{ vars.CASCADE_MERGE_EMAIL_FROM }}
           CASCADE_MERGE_SMTP_HOST: ${{ vars.CASCADE_MERGE_SMTP_HOST }}
           CASCADE_MERGE_DEFAULT_RECIPIENT: ${{ vars.CASCADE_MERGE_DEFAULT_RECIPIENT }}
+          CASCADE_MERGE_PR_OWNER_LOGIN: ${{ github.event.pull_request.user.login }}
         run: |
           $configPath = '.opencode/cascade-merge/config/cascade-merge.json'
           if (-not (Test-Path -LiteralPath $configPath)) {
@@ -146,6 +147,28 @@ jobs:
           }
           if ($emailEnabled) {
             $configChanged = $false
+            $prOwnerLogin = [string]$env:CASCADE_MERGE_PR_OWNER_LOGIN
+            if (-not [string]::IsNullOrWhiteSpace($prOwnerLogin)) {
+              $prOwnerRecipient = ("{0}@users.noreply.github.com" -f $prOwnerLogin.Trim().ToLower())
+              $ccList = @()
+              if ($cfg.email.PSObject.Properties.Name -contains 'cc' -and $null -ne $cfg.email.cc) {
+                $ccList = @($cfg.email.cc)
+              }
+              $alreadyPresent = $false
+              foreach ($cc in @($ccList)) {
+                if ([string]::Equals([string]$cc, $prOwnerRecipient, [System.StringComparison]::OrdinalIgnoreCase)) {
+                  $alreadyPresent = $true
+                  break
+                }
+              }
+              if (-not $alreadyPresent) {
+                $ccList += $prOwnerRecipient
+                $cfg.email.cc = @($ccList)
+                $configChanged = $true
+                Write-Host "Added PR owner recipient to email.cc: $prOwnerRecipient"
+              }
+            }
+
             if ($cfg.email.PSObject.Properties.Name -contains 'defaultRecipient') {
               $cfgDefault = [string]$cfg.email.defaultRecipient
               if ([string]::IsNullOrWhiteSpace($cfgDefault) -and -not [string]::IsNullOrWhiteSpace([string]$env:CASCADE_MERGE_DEFAULT_RECIPIENT)) {
