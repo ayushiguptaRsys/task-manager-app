@@ -2630,6 +2630,19 @@ function Get-RunnerEmail {
     return $null
 }
 
+function Get-TriggeredPrOwnerEmail {
+    if ([string]$env:GITHUB_ACTIONS -ne 'true') { return $null }
+    $login = ([string]$env:CASCADE_MERGE_PR_OWNER_LOGIN).Trim()
+    if (-not $login -or $login -match '\[bot\]$') { return $null }
+    if ($script:emailRecipients -and $script:emailRecipients.ContainsKey($login)) {
+        $mapped = [string]$script:emailRecipients[$login]
+        if (Test-EmailAddress $mapped) { return $mapped.Trim() }
+    }
+    $candidate = ("{0}@users.noreply.github.com" -f $login.ToLowerInvariant())
+    if (Test-EmailAddress $candidate) { return $candidate }
+    return $null
+}
+
 function Test-OutlookAvailable {
     # No-password delivery path for a workstation with Outlook signed in.
     foreach ($key in @(
@@ -2999,6 +3012,11 @@ function Send-SummaryEmail {
         $seen[$runner.Trim().ToLower()] = $true
         $recipients.Add($runner.Trim())
     }
+    $triggeredPrOwner = Get-TriggeredPrOwnerEmail
+    if ((Test-EmailAddress $triggeredPrOwner) -and -not $seen.ContainsKey($triggeredPrOwner.Trim().ToLower())) {
+        $seen[$triggeredPrOwner.Trim().ToLower()] = $true
+        $recipients.Add($triggeredPrOwner.Trim())
+    }
     if ((Test-EmailAddress $script:emailFrom) -and -not $seen.ContainsKey($script:emailFrom.Trim().ToLower())) {
         $seen[$script:emailFrom.Trim().ToLower()] = $true
         $recipients.Add($script:emailFrom.Trim())
@@ -3038,6 +3056,9 @@ function Send-SummaryEmail {
     if ($script:emailAttachReport) {
         if ($ReportPath -and (Test-Path -LiteralPath $ReportPath)) { $attachments.Add($ReportPath) }
         else { foreach ($summaryAttachment in @(Get-SummaryAttachments)) { $attachments.Add($summaryAttachment) } }
+        if ($hasFailures -and $script:conflictLogPath -and (Test-Path -LiteralPath $script:conflictLogPath)) {
+            $attachments.Add($script:conflictLogPath)
+        }
     }
 
     try {
