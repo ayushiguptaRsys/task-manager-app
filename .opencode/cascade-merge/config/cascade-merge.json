@@ -18,12 +18,6 @@
   "email": {
     "enabled": true,
     "defaultRecipient": "ayushi.gupta@rsystems.com",
-    "smtpHost": "smtp.office365.com",
-    "smtpPort": 587,
-    "useSsl": true,
-    "from": "ayushi.gupta@rsystems.com",
-    "credentialUser": "ayushi.gupta@rsystems.com",
-    "credentialPasswordEnv": "CASCADE_MERGE_SMTP_PASSWORD",
     "sendSummaryReport": true,
     "cc": []
   }

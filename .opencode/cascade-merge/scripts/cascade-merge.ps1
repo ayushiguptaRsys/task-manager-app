@@ -2656,6 +2656,8 @@ function Get-RunnerEmail {
             $mapped = [string]$script:emailRecipients[$login]
             if (Test-EmailAddress $mapped) { return $mapped.Trim() }
         }
+        $noreply = Get-GitHubNoreplyAddress -Login $login
+        if (Test-EmailAddress $noreply) { return $noreply.Trim() }
         if (Test-EmailAddress $script:emailDefaultRecipient) { return $script:emailDefaultRecipient.Trim() }
         if (Test-EmailAddress $script:emailFrom) { return $script:emailFrom.Trim() }
         return $null
@@ -2832,6 +2834,10 @@ function Send-CascadeMergeMail {
 function Test-EmailReady {
     # Config gate shared by conflict and summary mail. Logs why an email was skipped.
     param([string]$Kind, [string]$Branch, [string]$Source)
+    if ([string]$env:CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY -eq 'true') {
+        Write-Host 'cascade-merge:email=disabled delivery=github-notifications'
+        return $false
+    }
     if (-not $script:emailEnabled) { return $false }
     if ([string]::IsNullOrWhiteSpace($script:emailSmtpHost) -or [string]::IsNullOrWhiteSpace($script:emailFrom)) {
         if (Test-OutlookAvailable) {
