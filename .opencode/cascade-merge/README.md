@@ -242,7 +242,7 @@ Cascade Merge does not post comments on pull requests. Run reports and configure
 Recipient derivation order:
 
 1. explicit mapping from `email.recipients`
-2. PR author fallback as `<github-login>@users.noreply.github.com`
+2. PR author fallback as GitHub noreply (`<id>+<github-login>@users.noreply.github.com` when resolvable, otherwise `<github-login>@users.noreply.github.com`)
 3. commit-author email discovered from branch history (for PR creator / branch owner)
 4. default from `email.defaultRecipient`
 5. sender fallback from `email.from` / `CASCADE_MERGE_EMAIL_FROM` (ensures a deliverable address)
@@ -253,7 +253,7 @@ Recipient derivation order:
 
 - Local run: Outlook path (when available)
 - GitHub run: SMTP using repository secret/variable settings
-- On `pull_request` workflow runs, the triggering PR owner is auto-included in the run-summary email as `<github-login>@users.noreply.github.com`
+- On `pull_request` workflow runs, the triggering PR owner is auto-included in the run-summary email using GitHub noreply (prefers `<id>+<github-login>@users.noreply.github.com`)
 - When the run has conflicts/failures, the run-summary email also attaches the conflict log (along with the summary report attachment when enabled)
 
 For GitHub workflow runs, set repository variable `CASCADE_MERGE_DEFAULT_RECIPIENT` so summary/conflict emails always include your mailbox even when `email.defaultRecipient` is empty in config.

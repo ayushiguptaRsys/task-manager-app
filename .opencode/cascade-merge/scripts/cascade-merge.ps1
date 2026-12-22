@@ -65,6 +65,7 @@ $script:emailAttachReport     = $true
 $script:emailSendSummaryReport = $true
 $script:summaryRecipients      = New-Object System.Collections.Generic.List[string]
 $script:branchAuthors          = @{}
+$script:noreplyByLogin         = @{}
 $script:lastReportPath         = $null
 $script:emailsSent             = 0
 $script:emailsFailed           = 0
@@ -2517,7 +2518,7 @@ function Get-RecipientCandidates {
     # Recipient lookup order (PR/branch author first, then fallbacks):
     #   1. email.recipients[<branch>]       (person's explicit override)
     #   2. email.recipients[<github login>] (the PR author / branch owner)
-    #   3. <github login>@users.noreply.github.com (automatic PR-author fallback)
+    #   3. GitHub noreply derived from login (prefers <id>+<login>@users.noreply.github.com)
     #   4. earliest commit author unique to origin/<branch> (no PR: approximates creator)
     #   5. last commit author of origin/<branch> (skips bot addresses)
     #   6. email.defaultRecipient (guarantees a recipient when configured)
@@ -2541,7 +2542,10 @@ function Get-RecipientCandidates {
         }
     }
     if (-not [string]::IsNullOrWhiteSpace($login) -and $login -notmatch '\[bot\]$') {
-        $candidates.Add(("{0}@users.noreply.github.com" -f $login.Trim().ToLower()))
+        $noreply = Get-GitHubNoreplyAddress -Login $login
+        if (-not [string]::IsNullOrWhiteSpace($noreply)) {
+            $candidates.Add($noreply)
+        }
     }
 
     $repo = [string]$script:syncRepoDir
@@ -2630,6 +2634,38 @@ function Get-RunnerEmail {
     return $null
 }
 
+function Get-GitHubNoreplyAddress {
+    param([string]$Login)
+    $trimmed = ([string]$Login).Trim()
+    if (-not $trimmed -or $trimmed -match '\[bot\]$') { return $null }
+    $key = $trimmed.ToLowerInvariant()
+    if ($script:noreplyByLogin.ContainsKey($key)) { return [string]$script:noreplyByLogin[$key] }
+
+    $candidate = $null
+    if ([string]$env:GITHUB_ACTIONS -eq 'true' -and -not [string]::IsNullOrWhiteSpace([string]$script:token)) {
+        try {
+            $user = Invoke-GithubApiJson -Path ("users/{0}" -f $key)
+            $idValue = if ($user -and $user.PSObject.Properties.Name -contains 'id') { [string]$user.id } else { '' }
+            if (-not [string]::IsNullOrWhiteSpace($idValue)) {
+                $candidate = ("{0}+{1}@users.noreply.github.com" -f $idValue, $key)
+            }
+        }
+        catch {
+            Write-Log -Label 'email-noreply-lookup-failed' -Object @{ login = $key; error = $_.Exception.Message }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($candidate)) {
+        $candidate = ("{0}@users.noreply.github.com" -f $key)
+    }
+    if (Test-EmailAddress $candidate) {
+        $script:noreplyByLogin[$key] = $candidate
+        return $candidate
+    }
+    $script:noreplyByLogin[$key] = $null
+    return $null
+}
+
 function Get-TriggeredPrOwnerEmail {
     if ([string]$env:GITHUB_ACTIONS -ne 'true') { return $null }
     $login = ([string]$env:CASCADE_MERGE_PR_OWNER_LOGIN).Trim()
@@ -2638,9 +2674,7 @@ function Get-TriggeredPrOwnerEmail {
         $mapped = [string]$script:emailRecipients[$login]
         if (Test-EmailAddress $mapped) { return $mapped.Trim() }
     }
-    $candidate = ("{0}@users.noreply.github.com" -f $login.ToLowerInvariant())
-    if (Test-EmailAddress $candidate) { return $candidate }
-    return $null
+    return (Get-GitHubNoreplyAddress -Login $login)
 }
 
 function Test-OutlookAvailable {
