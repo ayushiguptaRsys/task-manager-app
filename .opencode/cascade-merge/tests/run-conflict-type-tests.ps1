@@ -22,7 +22,7 @@ $needed = @(
     'Test-ResolveFileByGitMergeFile', 'Resolve-UnmergedFiles', 'Complete-MergeCommit',
     'Resolve-MergeConflictForNode', 'Resolve-CascadeMergeFilePath', 'Get-ConflictLogPath',
     'Write-ConflictLog', 'Get-ConflictStatusCodes', 'Get-ConflictKindText', 'Get-ConflictHunkLines',
-    'Get-ConflictFileDetails', 'Register-MergeConflict'
+    'Get-ConflictFileDetails', 'Get-NodeState', 'Register-MergeConflict'
 )
 $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $syncScript), [ref]$null, [ref]$null)
 $defs = $ast.FindAll({
@@ -38,7 +38,7 @@ function Test-CrashPoint { param([string]$Name) }
 function Send-ConflictEmail { }
 $script:lastConflictReason = $null
 function Add-BranchResult {
-    param([string]$Branch, [string]$Source, [string]$Action, [string]$Reason = '')
+    param([string]$Branch, [string]$Source, [string]$Action, [string]$Reason = '', [string]$SourceSha = '', [string]$MergeSha = '')
     $script:lastConflictReason = $Reason
 }
 $script:state = @{
