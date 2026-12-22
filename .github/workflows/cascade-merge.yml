@@ -3,7 +3,6 @@ name: Cascade merge
 on:
   pull_request:
     types: [closed]
-    branches: [main]
   workflow_dispatch:
     inputs:
       mode:
@@ -26,8 +25,49 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  sync:
+  resolve-config:
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    runs-on: windows-latest
+    outputs:
+      should_run: ${{ steps.config.outputs.should_run }}
+      cascade_branch: ${{ steps.config.outputs.cascade_branch }}
+    steps:
+      - name: Check out config branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch || github.event.pull_request.base.ref || github.ref_name }}
+          fetch-depth: 1
+
+      - name: Resolve configured default branch
+        id: config
+        shell: pwsh
+        env:
+          CASCADE_MERGE_PR_BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+        run: |
+          $configPath = '.opencode/cascade-merge/config/cascade-merge.json'
+          if (-not (Test-Path -LiteralPath $configPath)) {
+            Write-Host "::error::Missing cascade merge config: $configPath"
+            exit 1
+          }
+          $cfg = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+          $branch = [string]$cfg.mainBranch
+          if ([string]::IsNullOrWhiteSpace($branch)) {
+            Write-Host "::error::mainBranch is missing from $configPath"
+            exit 1
+          }
+          $shouldRun = $true
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request' -and
+              -not [string]::Equals($env:CASCADE_MERGE_PR_BASE_BRANCH, $branch, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Write-Host "::notice::Skipping Cascade Merge: PR base '$env:CASCADE_MERGE_PR_BASE_BRANCH' does not match configured mainBranch '$branch'."
+            $shouldRun = $false
+          }
+          "cascade_branch=$branch" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "should_run=$($shouldRun.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "cascade-merge:workflow-config=loaded path=$configPath mainBranch=$branch shouldRun=$shouldRun"
+
+  sync:
+    needs: resolve-config
+    if: needs.resolve-config.outputs.should_run == 'true'
     runs-on: windows-latest
     timeout-minutes: 90
 
@@ -35,7 +75,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ needs.resolve-config.outputs.cascade_branch }}
           fetch-depth: 0
           persist-credentials: true
 
@@ -189,6 +229,16 @@ jobs:
             if ([string]::IsNullOrWhiteSpace($resolvedHost)) {
               Write-Host "::warning::Email is enabled but SMTP host is missing. Set email.smtpHost in $configPath or repository variable CASCADE_MERGE_SMTP_HOST. Email notifications may be skipped."
             }
+            $credentialUser = [string]$cfg.email.credentialUser
+            $passwordEnv = [string]$cfg.email.credentialPasswordEnv
+            if ([string]::IsNullOrWhiteSpace($passwordEnv)) { $passwordEnv = 'CASCADE_MERGE_SMTP_PASSWORD' }
+            $passwordConfigured = -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($passwordEnv))
+            if (-not [string]::IsNullOrWhiteSpace($credentialUser) -and -not $passwordConfigured) {
+              Write-Host "::warning::SMTP username is configured but its password environment variable '$passwordEnv' is empty. Add it as a GitHub Actions secret; email notifications may fail."
+            }
+            $hostSource = if (-not [string]::IsNullOrWhiteSpace($cfgHost)) { 'config' } elseif (-not [string]::IsNullOrWhiteSpace([string]$env:CASCADE_MERGE_SMTP_HOST)) { 'repository-variable' } else { 'missing' }
+            $fromSource = if (-not [string]::IsNullOrWhiteSpace($cfgFrom)) { 'config' } elseif (-not [string]::IsNullOrWhiteSpace([string]$env:CASCADE_MERGE_EMAIL_FROM)) { 'repository-variable' } else { 'missing' }
+            Write-Host "cascade-merge:email-config=loaded path=$configPath enabled=true hostSource=$hostSource fromSource=$fromSource credentialUserConfigured=$(-not [string]::IsNullOrWhiteSpace($credentialUser)) passwordConfigured=$passwordConfigured"
 
             if ($configChanged) {
               $cfg | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $configPath -Encoding utf8
