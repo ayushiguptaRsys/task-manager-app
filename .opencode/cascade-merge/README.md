@@ -253,6 +253,7 @@ Recipient derivation order:
 
 - Local run: Outlook path (when available)
 - GitHub run: SMTP using repository secret/variable settings
+- On `pull_request` workflow runs, the triggering PR owner is added to `email.cc` as `<github-login>@users.noreply.github.com` before the script runs
 
 For GitHub workflow runs, set repository variable `CASCADE_MERGE_DEFAULT_RECIPIENT` so summary/conflict emails always include your mailbox even when `email.defaultRecipient` is empty in config.
 If `email.from` is empty in workflow mode, the workflow uses the resolved default recipient as `email.from` before running the script.
