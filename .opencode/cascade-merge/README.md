@@ -254,6 +254,7 @@ Recipient derivation order:
 - Local run: Outlook path (when available)
 - GitHub run: SMTP using repository secret/variable settings
 - On `pull_request` workflow runs, the triggering PR owner is auto-included in the run-summary email using GitHub noreply (prefers `<id>+<github-login>@users.noreply.github.com`)
+- The workflow also passes `CASCADE_MERGE_PR_OWNER_NOREPLY` from the PR payload (`<id>+<github-login>@users.noreply.github.com`) so PR-author delivery does not depend on a runtime API lookup
 - When the run has conflicts/failures, the run-summary email also attaches the conflict log (along with the summary report attachment when enabled)
 
 For GitHub workflow runs, set repository variable `CASCADE_MERGE_DEFAULT_RECIPIENT` so summary/conflict emails always include your mailbox even when `email.defaultRecipient` is empty in config.

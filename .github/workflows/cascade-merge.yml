@@ -18,6 +18,7 @@ on:
 permissions:
   contents: write
   pull-requests: read
+  issues: write
   actions: read
 
 concurrency:
@@ -158,10 +159,7 @@ jobs:
       - name: Ensure prerequisites
         shell: pwsh
         env:
-          CASCADE_MERGE_SMTP_PASSWORD: ${{ secrets.CASCADE_MERGE_SMTP_PASSWORD }}
-          CASCADE_MERGE_EMAIL_FROM: ${{ vars.CASCADE_MERGE_EMAIL_FROM }}
-          CASCADE_MERGE_SMTP_HOST: ${{ vars.CASCADE_MERGE_SMTP_HOST }}
-          CASCADE_MERGE_DEFAULT_RECIPIENT: ${{ vars.CASCADE_MERGE_DEFAULT_RECIPIENT }}
+          CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY: 'false'
         run: |
           $configPath = '.opencode/cascade-merge/config/cascade-merge.json'
           if (-not (Test-Path -LiteralPath $configPath)) {
@@ -178,72 +176,7 @@ jobs:
             exit 1
           }
 
-          $emailEnabled = $false
-          if ($cfg.PSObject.Properties.Name -contains 'email' -and $null -ne $cfg.email) {
-            if ($cfg.email.PSObject.Properties.Name -contains 'enabled') {
-              $emailEnabled = [bool]$cfg.email.enabled
-            }
-          }
-          if ($emailEnabled) {
-            $configChanged = $false
-            if ($cfg.email.PSObject.Properties.Name -contains 'defaultRecipient') {
-              $cfgDefault = [string]$cfg.email.defaultRecipient
-              if ([string]::IsNullOrWhiteSpace($cfgDefault) -and -not [string]::IsNullOrWhiteSpace([string]$env:CASCADE_MERGE_DEFAULT_RECIPIENT)) {
-                $cfg.email.defaultRecipient = [string]$env:CASCADE_MERGE_DEFAULT_RECIPIENT
-                $configChanged = $true
-                Write-Host "Applied workflow default recipient from CASCADE_MERGE_DEFAULT_RECIPIENT."
-              }
-            }
-
-            $cfgFrom = ''
-            $cfgHost = ''
-            $cfgDefaultRecipient = ''
-            if ($cfg.email.PSObject.Properties.Name -contains 'from' -and -not [string]::IsNullOrWhiteSpace([string]$cfg.email.from)) {
-              $cfgFrom = [string]$cfg.email.from
-            }
-            if ($cfg.email.PSObject.Properties.Name -contains 'smtpHost' -and -not [string]::IsNullOrWhiteSpace([string]$cfg.email.smtpHost)) {
-              $cfgHost = [string]$cfg.email.smtpHost
-            }
-            if ($cfg.email.PSObject.Properties.Name -contains 'defaultRecipient' -and -not [string]::IsNullOrWhiteSpace([string]$cfg.email.defaultRecipient)) {
-              $cfgDefaultRecipient = [string]$cfg.email.defaultRecipient
-            }
-
-            if ([string]::IsNullOrWhiteSpace($cfgFrom) -and -not [string]::IsNullOrWhiteSpace($cfgDefaultRecipient)) {
-              if ($cfg.email.PSObject.Properties.Name -contains 'from') {
-                $cfg.email.from = $cfgDefaultRecipient
-              }
-              else {
-                $cfg.email | Add-Member -NotePropertyName 'from' -NotePropertyValue $cfgDefaultRecipient
-              }
-              $cfgFrom = $cfgDefaultRecipient
-              $configChanged = $true
-              Write-Host "Applied email.from from default recipient for workflow run."
-            }
-
-            $resolvedFrom = if (-not [string]::IsNullOrWhiteSpace($cfgFrom)) { $cfgFrom } else { [string]$env:CASCADE_MERGE_EMAIL_FROM }
-            $resolvedHost = if (-not [string]::IsNullOrWhiteSpace($cfgHost)) { $cfgHost } else { [string]$env:CASCADE_MERGE_SMTP_HOST }
-
-            if ([string]::IsNullOrWhiteSpace($resolvedFrom)) {
-              Write-Host "::warning::Email is enabled but sender is missing. Set email.from in $configPath or repository variable CASCADE_MERGE_EMAIL_FROM. Email notifications may be skipped."
-            }
-            if ([string]::IsNullOrWhiteSpace($resolvedHost)) {
-              Write-Host "::warning::Email is enabled but SMTP host is missing. Set email.smtpHost in $configPath or repository variable CASCADE_MERGE_SMTP_HOST. Email notifications may be skipped."
-            }
-            $credentialUser = [string]$cfg.email.credentialUser
-            $passwordEnv = [string]$cfg.email.credentialPasswordEnv
-            if ([string]::IsNullOrWhiteSpace($passwordEnv)) { $passwordEnv = 'CASCADE_MERGE_SMTP_PASSWORD' }
-            $passwordConfigured = -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($passwordEnv))
-            if (-not [string]::IsNullOrWhiteSpace($credentialUser) -and -not $passwordConfigured) {
-              Write-Host "::warning::SMTP username is configured but its password environment variable '$passwordEnv' is empty. Add it as a GitHub Actions secret; email notifications may fail."
-            }
-            $hostSource = if (-not [string]::IsNullOrWhiteSpace($cfgHost)) { 'config' } elseif (-not [string]::IsNullOrWhiteSpace([string]$env:CASCADE_MERGE_SMTP_HOST)) { 'repository-variable' } else { 'missing' }
-            $fromSource = if (-not [string]::IsNullOrWhiteSpace($cfgFrom)) { 'config' } elseif (-not [string]::IsNullOrWhiteSpace([string]$env:CASCADE_MERGE_EMAIL_FROM)) { 'repository-variable' } else { 'missing' }
-            Write-Host "cascade-merge:email-config=loaded path=$configPath enabled=true hostSource=$hostSource fromSource=$fromSource credentialUserConfigured=$(-not [string]::IsNullOrWhiteSpace($credentialUser)) passwordConfigured=$passwordConfigured"
-
-            if ($configChanged) {
-              $cfg | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $configPath -Encoding utf8
-            }
-          }
+          Write-Host "cascade-merge:notification-mode=github-only config=$configPath"
 
       - name: Set up Node.js
         if: hashFiles('package.json') != ''
@@ -269,15 +202,13 @@ jobs:
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CASCADE_MERGE_SMTP_PASSWORD: ${{ secrets.CASCADE_MERGE_SMTP_PASSWORD }}
-          CASCADE_MERGE_EMAIL_FROM: ${{ vars.CASCADE_MERGE_EMAIL_FROM }}
-          CASCADE_MERGE_SMTP_HOST: ${{ vars.CASCADE_MERGE_SMTP_HOST }}
+          CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY: 'false'
           CASCADE_MERGE_PR_OWNER_LOGIN: ${{ github.event.pull_request.user.login }}
+          CASCADE_MERGE_PR_OWNER_NOREPLY: ${{ format('{0}+{1}@users.noreply.github.com', github.event.pull_request.user.id, github.event.pull_request.user.login) }}
         run: |
           New-Item -ItemType Directory -Force -Path '.opencode/cascade-merge/reports' | Out-Null
           New-Item -ItemType Directory -Force -Path '.opencode/cascade-merge/state' | Out-Null
           $runLog = '.opencode/cascade-merge/reports/workflow-cascade-merge.log'
-          "script_started=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           $args = '${{ steps.mode.outputs.script_args }}'
           if ([string]::IsNullOrWhiteSpace($args)) {
             powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\.opencode\cascade-merge\scripts\cascade-merge-supervised.ps1 2>&1 | Tee-Object -FilePath $runLog
@@ -286,11 +217,6 @@ jobs:
             powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\.opencode\cascade-merge\scripts\cascade-merge-supervised.ps1 $args 2>&1 | Tee-Object -FilePath $runLog
           }
           $exitCode = $LASTEXITCODE
-          $summaryEmailSent = $false
-          if (Test-Path -LiteralPath $runLog) {
-            $summaryEmailSent = $null -ne (Select-String -Path $runLog -Pattern 'cascade-merge:email=sent summary' -SimpleMatch -ErrorAction SilentlyContinue | Select-Object -First 1)
-          }
-          "summary_email_sent=$($summaryEmailSent.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           if ($exitCode -ne 0) {
             $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
             $summaryPath = '.opencode/cascade-merge/reports/workflow-failure-summary.md'
@@ -388,16 +314,101 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
-      - name: Email workflow failures outside the merge script
-        if: ${{ failure() && (steps.run-cascade-merge.outcome == 'success' || steps.run-cascade-merge.outputs.script_started != 'true' || steps.run-cascade-merge.outputs.summary_email_sent != 'true') }}
-        shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CASCADE_MERGE_PR_OWNER_LOGIN: ${{ github.event.pull_request.user.login }}
-          CASCADE_MERGE_SCRIPT_OUTCOME: ${{ steps.run-cascade-merge.outcome }}
-          CASCADE_MERGE_SMTP_PASSWORD: ${{ secrets.CASCADE_MERGE_SMTP_PASSWORD }}
-          CASCADE_MERGE_EMAIL_FROM: ${{ vars.CASCADE_MERGE_EMAIL_FROM }}
-          CASCADE_MERGE_SMTP_HOST: ${{ vars.CASCADE_MERGE_SMTP_HOST }}
-          CASCADE_MERGE_DEFAULT_RECIPIENT: ${{ vars.CASCADE_MERGE_DEFAULT_RECIPIENT }}
-        run: |
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\.opencode\cascade-merge\scripts\send-workflow-failure.ps1
+      - name: Notify PR author and workflow actor about success
+        if: ${{ success() && github.event_name == 'pull_request' && github.event.pull_request.merged == true && steps.run-cascade-merge.outcome == 'success' }}
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const pr = context.payload.pull_request;
+            if (!pr) return;
+
+            const participants = [...new Set([pr.user?.login, context.actor])]
+              .filter(login => login && !/\[bot\]$/i.test(login));
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const summaryPath = '.opencode/cascade-merge/cascade-merge-live-summary.md';
+            const summary = (fs.existsSync(summaryPath)
+              ? fs.readFileSync(summaryPath, 'utf8').trim()
+              : 'Cascade Merge completed successfully. See the workflow run for details.')
+              .replace(/@/g, '@\u200b');
+            const body = [
+              participants.map(login => `@${login}`).join(' '),
+              '',
+              `Cascade Merge completed successfully for PR #${pr.number}.`,
+              '',
+              'Run summary and commit details:',
+              '',
+              summary.slice(0, 12000),
+              summary.length > 12000 ? '\n(Summary shortened; see the report artifact for full details.)' : '',
+              '',
+              `Full report and artifacts: ${runUrl}`
+            ];
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              body: body.join('\n')
+            });
+
+      - name: Notify PR author and workflow actor about failure
+        if: ${{ always() && github.event_name == 'pull_request' && github.event.pull_request.merged == true && failure() }}
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const pr = context.payload.pull_request;
+            if (!pr) return;
+
+            const logPath = '.opencode/cascade-merge/reports/workflow-cascade-merge.log';
+            const marker = 'cascade-merge:merge-conflict=';
+            const conflicts = [];
+            if (fs.existsSync(logPath)) {
+              for (const line of fs.readFileSync(logPath, 'utf8').split(/\r?\n/)) {
+                const markerIndex = line.indexOf(marker);
+                if (markerIndex < 0) continue;
+                try {
+                  conflicts.push(JSON.parse(line.slice(markerIndex + marker.length)));
+                } catch (error) {
+                  core.warning(`Could not parse a conflict summary line: ${error.message}`);
+                }
+              }
+            }
+
+            const participants = [...new Set([pr.user?.login, context.actor])]
+              .filter(login => login && !/\[bot\]$/i.test(login));
+            const safeText = value => String(value || '').replace(/@/g, '@\u200b').replace(/\s+/g, ' ').trim();
+            const code = value => `\`${String(value || '').replace(/`/g, '\\`').replace(/\r?\n/g, ' ')}\``;
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = [
+              participants.map(login => `@${login}`).join(' '),
+              '',
+              `Cascade Merge failed for PR #${pr.number}.`,
+              ''
+            ];
+
+            if (conflicts.length) {
+              body.push('Conflict details:');
+              for (const conflict of conflicts) {
+                body.push(
+                  `- **${code(conflict.source)} → ${code(conflict.branch)}**: ${safeText(conflict.reason) || 'Merge conflict.'}`,
+                  `  - Files: ${(conflict.files || []).map(code).join(', ') || 'See workflow report.'}`
+                );
+              }
+              body.push('');
+            } else {
+              body.push('The workflow failed; see the run for the exact failed step and details.', '');
+            }
+
+            body.push(
+              `Workflow run and reports: ${runUrl}`,
+              '',
+              'The failed branch was not pushed.'
+            );
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              body: body.join('\n')
+            });
