@@ -241,24 +241,32 @@ Cascade Merge does not post comments on pull requests. Run reports and configure
 
 Recipient derivation order:
 
-1. explicit mapping from `email.recipients`
-2. PR author fallback as GitHub noreply (`<id>+<github-login>@users.noreply.github.com` when resolvable, otherwise `<github-login>@users.noreply.github.com`)
-3. commit-author email discovered from branch history (for PR creator / branch owner)
-4. default from `email.defaultRecipient`
+1. explicit mapping from `email.recipients` (primary for PR owner and workflow runner by login)
+2. explicit PR-owner email from workflow (`CASCADE_MERGE_PR_OWNER_EMAIL`, resolved from PR commits when available)
+3. commit-author email discovered from branch history (explicit fallback for branch ownership only; must be deliverable)
+4. default from `email.defaultRecipient` / `CASCADE_MERGE_DEFAULT_RECIPIENT`
 5. sender fallback from `email.from` / `CASCADE_MERGE_EMAIL_FROM` (ensures a deliverable address)
 
+GitHub `users.noreply.github.com` addresses are intentionally not treated as deliverable owner/runner emails.
 `email.domain` is still used for sender/domain settings, but recipient usernames are not auto-expanded to `<github-login>@<domain>`.
 
 ### 12.3 Sending path
 
 - Local run: Outlook path (when available)
 - GitHub run: SMTP using repository secret/variable settings
-- On `pull_request` workflow runs, the triggering PR owner is auto-included in the run-summary email using GitHub noreply (prefers `<id>+<github-login>@users.noreply.github.com`)
-- The workflow also passes `CASCADE_MERGE_PR_OWNER_NOREPLY` from the PR payload (`<id>+<github-login>@users.noreply.github.com`) so PR-author delivery does not depend on a runtime API lookup
+- On `pull_request` workflow runs, the triggering PR owner login is provided and PR commit author email is resolved (when available) for direct delivery
+- On manual (`workflow_dispatch`) runs, `pr_number` is optional; provide it when you want the workflow to resolve that PR owner and PR commit author email
 - When the run has conflicts/failures, the run-summary email also attaches the conflict log (along with the summary report attachment when enabled)
 
-For GitHub workflow runs, set repository variable `CASCADE_MERGE_DEFAULT_RECIPIENT` so summary/conflict emails always include your mailbox even when `email.defaultRecipient` is empty in config.
-If `email.from` is empty in workflow mode, the workflow uses the resolved default recipient as `email.from` before running the script.
+For GitHub workflow runs, configure:
+- repository variable `CASCADE_MERGE_SMTP_HOST`
+- repository variable `CASCADE_MERGE_EMAIL_FROM`
+- repository variable `CASCADE_MERGE_EMAIL_CREDENTIAL_USER` (optional; required only when your SMTP server needs explicit auth user)
+- repository variable `CASCADE_MERGE_DEFAULT_RECIPIENT` (recommended fallback recipient)
+- repository secret `CASCADE_MERGE_SMTP_PASSWORD`
+
+Also map team GitHub logins to real mailboxes in `email.recipients` for reliable PR-owner/runner delivery.
+When SMTP config is incomplete, email sending is skipped with explicit warnings; merge/report/artifact behavior is unchanged.
 
 ---
 
@@ -293,6 +301,9 @@ Important keys include:
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .opencode\cascade-merge\tests\run-resume-tests.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .opencode\cascade-merge\tests\run-conflict-type-tests.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .opencode\cascade-merge\tests\run-email-notification-tests.ps1
+# Optional full SMTP integration (requires sandbox SMTP credentials in env vars):
+powershell -NoProfile -ExecutionPolicy Bypass -File .opencode\cascade-merge\tests\run-email-integration-test.ps1
 ```
 
 ### 15.2 GitHub workflow verification

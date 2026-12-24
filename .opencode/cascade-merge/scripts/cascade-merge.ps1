@@ -65,10 +65,10 @@ $script:emailAttachReport     = $true
 $script:emailSendSummaryReport = $true
 $script:summaryRecipients      = New-Object System.Collections.Generic.List[string]
 $script:branchAuthors          = @{}
-$script:noreplyByLogin         = @{}
 $script:lastReportPath         = $null
 $script:emailsSent             = 0
 $script:emailsFailed           = 0
+$script:lastEmailDeliveryMode  = ''
 $script:lastTestOutput   = $null
 $script:npmRoot       = Join-Path $env:TEMP 'cascade-merge-npm'
 $script:usingLocalRepo = $false
@@ -2433,6 +2433,68 @@ function Test-EmailAddress {
     return $Value.Trim() -match '^[^@\s]+@[^@\s]+\.[^@\s]+$'
 }
 
+function Test-DeliverableEmailAddress {
+    param([string]$Value)
+    if (-not (Test-EmailAddress $Value)) { return $false }
+    $trimmed = $Value.Trim()
+    if ($trimmed -match 'users\.noreply\.github\.com$') { return $false }
+    if ($trimmed -match 'github-actions\[bot\]|^actions@') { return $false }
+    return $true
+}
+
+function Test-AddressInList {
+    param([string[]]$List, [string]$Address)
+    if (-not (Test-EmailAddress $Address)) { return $false }
+    $target = $Address.Trim().ToLowerInvariant()
+    foreach ($item in @($List)) {
+        $text = [string]$item
+        if ([string]::IsNullOrWhiteSpace($text)) { continue }
+        if ($text.Trim().ToLowerInvariant() -eq $target) { return $true }
+    }
+    return $false
+}
+
+function New-RecipientResolution {
+    param([string]$Role, [string]$Login = '')
+    return [ordered]@{
+        role    = $Role
+        login   = [string]$Login
+        email   = $null
+        source  = ''
+        warning = ''
+    }
+}
+
+function Write-EmailRecipientStatus {
+    param(
+        [string]$Kind,
+        [hashtable]$Info,
+        [string]$Status,
+        [string]$Reason = ''
+    )
+    if ($null -eq $Info) { return }
+    $obj = [ordered]@{
+        kind   = $Kind
+        role   = [string]$Info.role
+        login  = [string]$Info.login
+        email  = [string]$Info.email
+        source = [string]$Info.source
+        status = $Status
+        reason = $Reason
+    }
+    Write-Log -Label 'email-recipient-status' -Object $obj
+    $parts = @(
+        "kind=$Kind",
+        "role=$([string]$Info.role)",
+        "status=$Status"
+    )
+    if (-not [string]::IsNullOrWhiteSpace([string]$Info.login)) { $parts += "login=$([string]$Info.login)" }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Info.email)) { $parts += "email=$([string]$Info.email)" }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Info.source)) { $parts += "source=$([string]$Info.source)" }
+    if (-not [string]::IsNullOrWhiteSpace($Reason)) { $parts += "reason=$Reason" }
+    Write-Host ("cascade-merge:email-recipient=" + ($parts -join ' '))
+}
+
 function Get-EmailCcRecipients {
     # Returns the configured email.cc addresses that are valid, de-duplicated (case-insensitive).
     # These are CC'd on every conflict and summary email, in addition to the developer/owner.
@@ -2550,10 +2612,9 @@ function Get-RecipientCandidates {
     # Recipient lookup order (PR/branch author first, then fallbacks):
     #   1. email.recipients[<branch>]       (person's explicit override)
     #   2. email.recipients[<github login>] (the PR author / branch owner)
-    #   3. GitHub noreply derived from login (prefers <id>+<login>@users.noreply.github.com)
-    #   4. earliest commit author unique to origin/<branch> (no PR: approximates creator)
-    #   5. last commit author of origin/<branch> (skips bot addresses)
-    #   6. email.defaultRecipient (guarantees a recipient when configured)
+    #   3. earliest commit author unique to origin/<branch> (explicit fallback)
+    #   4. last commit author of origin/<branch> (explicit fallback; skips bot/noreply addresses)
+    #   5. email.defaultRecipient (guarantees a recipient when configured)
     # GitHub does not record the literal branch creator, so the PR author is the
     # best stable identity; a branch with no PR falls back to the person who made
     # its first unique commit, then to the last commit author.
@@ -2573,13 +2634,6 @@ function Get-RecipientCandidates {
             $candidates.Add([string]$script:emailRecipients[$login])
         }
     }
-    if (-not [string]::IsNullOrWhiteSpace($login) -and $login -notmatch '\[bot\]$') {
-        $noreply = Get-GitHubNoreplyAddress -Login $login
-        if (-not [string]::IsNullOrWhiteSpace($noreply)) {
-            $candidates.Add($noreply)
-        }
-    }
-
     $repo = [string]$script:syncRepoDir
     if ($repo -and $Branch) {
         $commitEmail = ''
@@ -2589,8 +2643,7 @@ function Get-RecipientCandidates {
             foreach ($line in $raw) {
                 $text = [string]$line
                 if ([string]::IsNullOrWhiteSpace($text)) { continue }
-                $isBot = $text -match 'github-actions\[bot\]' -or $text -match '^actions@'
-                if (-not $isBot -and (Test-EmailAddress $text)) {
+                if (Test-DeliverableEmailAddress $text) {
                     $commitEmail = $text.Trim()
                     break
                 }
@@ -2605,8 +2658,7 @@ function Get-RecipientCandidates {
                 foreach ($line in $raw) {
                     $text = [string]$line
                     if ([string]::IsNullOrWhiteSpace($text)) { continue }
-                    $isBot = $text -match 'github-actions\[bot\]' -or $text -match '^actions@'
-                    if (-not $isBot -and (Test-EmailAddress $text)) {
+                    if (Test-DeliverableEmailAddress $text) {
                         $commitEmail = $text.Trim()
                         break
                     }
@@ -2618,6 +2670,7 @@ function Get-RecipientCandidates {
         }
         if ($commitEmail) {
             $candidates.Add($commitEmail)
+            Write-Log -Label 'email-recipient-fallback' -Object @{ kind = 'commit-author'; branch = $Branch; login = $login; email = $commitEmail }
         }
     }
 
@@ -2645,72 +2698,119 @@ function Get-ConflictRecipient {
     return $null
 }
 
-function Get-RunnerEmail {
-    # The person who started this run gets every conflict and summary email too.
-    # GitHub run: GITHUB_ACTOR (who merged into main or clicked Run workflow), mapped like a PR author.
-    # Local run: the repo's git user.email.
+function Resolve-WorkflowRunnerRecipient {
+    # Resolves workflow runner recipient; prefers configured mapping.
+    $login = ([string]$env:GITHUB_ACTOR).Trim()
+    $info = New-RecipientResolution -Role 'workflow-runner' -Login $login
     if ([string]$env:GITHUB_ACTIONS -eq 'true') {
-        $login = ([string]$env:GITHUB_ACTOR).Trim()
-        if (-not $login -or $login -match '\[bot\]$') { return $null }
+        if ([string]::IsNullOrWhiteSpace($login) -or $login -match '\[bot\]$') {
+            $info.warning = 'GITHUB_ACTOR is missing or bot; runner recipient cannot be resolved'
+            return $info
+        }
         if ($script:emailRecipients -and $script:emailRecipients.ContainsKey($login)) {
             $mapped = [string]$script:emailRecipients[$login]
-            if (Test-EmailAddress $mapped) { return $mapped.Trim() }
+            if (Test-DeliverableEmailAddress $mapped) {
+                $info.email = $mapped.Trim()
+                $info.source = 'email.recipients'
+                return $info
+            }
+            $info.warning = "email.recipients['$login'] is missing or not a deliverable address"
+            return $info
         }
-        $noreply = Get-GitHubNoreplyAddress -Login $login
-        if (Test-EmailAddress $noreply) { return $noreply.Trim() }
-        if (Test-EmailAddress $script:emailDefaultRecipient) { return $script:emailDefaultRecipient.Trim() }
-        if (Test-EmailAddress $script:emailFrom) { return $script:emailFrom.Trim() }
-        return $null
+        $explicitRunner = ([string]$env:CASCADE_MERGE_WORKFLOW_RUNNER_EMAIL).Trim()
+        if (Test-DeliverableEmailAddress $explicitRunner) {
+            $info.email = $explicitRunner
+            $info.source = 'CASCADE_MERGE_WORKFLOW_RUNNER_EMAIL'
+            return $info
+        }
+        if (Test-DeliverableEmailAddress $script:emailDefaultRecipient) {
+            $info.email = $script:emailDefaultRecipient.Trim()
+            $info.source = 'email.defaultRecipient'
+            $info.warning = "email.recipients['$login'] is not configured; using email.defaultRecipient"
+            return $info
+        }
+        if (Test-DeliverableEmailAddress $script:emailFrom) {
+            $info.email = $script:emailFrom.Trim()
+            $info.source = 'email.from'
+            $info.warning = "email.recipients['$login'] is not configured; using email.from"
+            return $info
+        }
+        $info.warning = "No deliverable workflow runner recipient. Missing email.recipients['$login'] and fallback recipients."
+        return $info
     }
+
     $gitEmail = Get-GitConfiguredEmail
-    if (Test-EmailAddress $gitEmail) { return $gitEmail }
-    if (Test-EmailAddress $script:emailFrom) { return $script:emailFrom.Trim() }
-    return $null
+    if (Test-DeliverableEmailAddress $gitEmail) {
+        $info.email = $gitEmail
+        $info.source = 'git.user.email'
+        return $info
+    }
+    if (Test-DeliverableEmailAddress $script:emailFrom) {
+        $info.email = $script:emailFrom.Trim()
+        $info.source = 'email.from'
+        return $info
+    }
+    $info.warning = 'No deliverable local runner recipient (git user.email / email.from missing)'
+    return $info
 }
 
-function Get-GitHubNoreplyAddress {
-    param([string]$Login)
-    $trimmed = ([string]$Login).Trim()
-    if (-not $trimmed -or $trimmed -match '\[bot\]$') { return $null }
-    $key = $trimmed.ToLowerInvariant()
-    if ($script:noreplyByLogin.ContainsKey($key)) { return [string]$script:noreplyByLogin[$key] }
-
-    $candidate = $null
-    if ([string]$env:GITHUB_ACTIONS -eq 'true' -and -not [string]::IsNullOrWhiteSpace([string]$script:token)) {
-        try {
-            $user = Invoke-GithubApiJson -Path ("users/{0}" -f $key)
-            $idValue = if ($user -and $user.PSObject.Properties.Name -contains 'id') { [string]$user.id } else { '' }
-            if (-not [string]::IsNullOrWhiteSpace($idValue)) {
-                $candidate = ("{0}+{1}@users.noreply.github.com" -f $idValue, $key)
-            }
+function Resolve-TriggeredPrOwnerRecipient {
+    # Resolves PR owner recipient; mapping is primary, commit-author email env is explicit fallback.
+    $login = ([string]$env:CASCADE_MERGE_PR_OWNER_LOGIN).Trim()
+    $info = New-RecipientResolution -Role 'pr-owner' -Login $login
+    if ([string]$env:GITHUB_ACTIONS -ne 'true') {
+        $info.warning = 'not a GitHub Actions run'
+        return $info
+    }
+    if ([string]::IsNullOrWhiteSpace($login) -or $login -match '\[bot\]$') {
+        $info.warning = 'PR owner login is missing or bot'
+        return $info
+    }
+    if ($script:emailRecipients -and $script:emailRecipients.ContainsKey($login)) {
+        $mapped = [string]$script:emailRecipients[$login]
+        if (Test-DeliverableEmailAddress $mapped) {
+            $info.email = $mapped.Trim()
+            $info.source = 'email.recipients'
+            return $info
         }
-        catch {
-            Write-Log -Label 'email-noreply-lookup-failed' -Object @{ login = $key; error = $_.Exception.Message }
-        }
+        $info.warning = "email.recipients['$login'] is missing or not a deliverable address"
+        return $info
     }
+    $explicitEmail = ([string]$env:CASCADE_MERGE_PR_OWNER_EMAIL).Trim()
+    if (Test-DeliverableEmailAddress $explicitEmail) {
+        $info.email = $explicitEmail
+        $info.source = 'commit-author-fallback'
+        $info.warning = "email.recipients['$login'] is not configured; using commit-author fallback"
+        return $info
+    }
+    if (-not [string]::IsNullOrWhiteSpace($explicitEmail) -and -not (Test-DeliverableEmailAddress $explicitEmail)) {
+        $info.warning = "CASCADE_MERGE_PR_OWNER_EMAIL is present but not a deliverable address for login '$login'"
+        return $info
+    }
+    $info.warning = "No deliverable PR owner recipient. Missing email.recipients['$login'] and commit-author fallback."
+    return $info
+}
 
-    if ([string]::IsNullOrWhiteSpace($candidate)) {
-        $candidate = ("{0}@users.noreply.github.com" -f $key)
-    }
-    if (Test-EmailAddress $candidate) {
-        $script:noreplyByLogin[$key] = $candidate
-        return $candidate
-    }
-    $script:noreplyByLogin[$key] = $null
-    return $null
+function Get-RunnerEmail {
+    $resolved = Resolve-WorkflowRunnerRecipient
+    return $resolved.email
 }
 
 function Get-TriggeredPrOwnerEmail {
-    if ([string]$env:GITHUB_ACTIONS -ne 'true') { return $null }
-    $login = ([string]$env:CASCADE_MERGE_PR_OWNER_LOGIN).Trim()
-    if (-not $login -or $login -match '\[bot\]$') { return $null }
-    if ($script:emailRecipients -and $script:emailRecipients.ContainsKey($login)) {
-        $mapped = [string]$script:emailRecipients[$login]
-        if (Test-EmailAddress $mapped) { return $mapped.Trim() }
+    $resolved = Resolve-TriggeredPrOwnerRecipient
+    return $resolved.email
+}
+
+function Get-WorkflowRunUrl {
+    $explicit = ([string]$env:CASCADE_MERGE_WORKFLOW_RUN_URL).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($explicit)) { return $explicit }
+    $server = ([string]$env:GITHUB_SERVER_URL).Trim()
+    $repo = ([string]$env:GITHUB_REPOSITORY).Trim()
+    $runId = ([string]$env:GITHUB_RUN_ID).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($server) -and -not [string]::IsNullOrWhiteSpace($repo) -and -not [string]::IsNullOrWhiteSpace($runId)) {
+        return "$server/$repo/actions/runs/$runId"
     }
-    $explicitNoreply = ([string]$env:CASCADE_MERGE_PR_OWNER_NOREPLY).Trim()
-    if (Test-EmailAddress $explicitNoreply) { return $explicitNoreply }
-    return (Get-GitHubNoreplyAddress -Login $login)
+    return $null
 }
 
 function Test-OutlookAvailable {
@@ -2763,6 +2863,22 @@ function Send-OutlookMail {
     }
 }
 
+function Get-SmtpValidationIssues {
+    $issues = New-Object System.Collections.Generic.List[string]
+    if ([string]::IsNullOrWhiteSpace($script:emailSmtpHost)) { $issues.Add('smtpHost is missing') }
+    if ([string]::IsNullOrWhiteSpace($script:emailFrom)) { $issues.Add('email.from is missing') }
+    if ([int]$script:emailSmtpPort -le 0) { $issues.Add('smtpPort must be greater than 0') }
+
+    $password = ''
+    if ($script:emailPasswordEnv) {
+        $password = [string][Environment]::GetEnvironmentVariable($script:emailPasswordEnv)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($script:emailCredentialUser) -and [string]::IsNullOrWhiteSpace($password)) {
+        $issues.Add("SMTP password is missing in env '$($script:emailPasswordEnv)'")
+    }
+    return @($issues)
+}
+
 function Send-CascadeMergeMail {
     # Sends every cascade-merge email. Prefers SMTP; when SMTP has no usable credentials
     # (or no host/sender), falls back to the signed-in Outlook profile on this workstation.
@@ -2776,6 +2892,7 @@ function Send-CascadeMergeMail {
     )
     $validTo = @($To | Where-Object { Test-EmailAddress $_ } | Select-Object -Unique)
     $validCc = @($Cc | Where-Object { Test-EmailAddress $_ } | Select-Object -Unique)
+    $script:lastEmailDeliveryMode = ''
     if ($validCc.Count -gt 0) {
         $toSet = @{}
         foreach ($a in $validTo) { $toSet[([string]$a).Trim().ToLowerInvariant()] = $true }
@@ -2783,21 +2900,20 @@ function Send-CascadeMergeMail {
     }
     if ($validTo.Count -eq 0 -and $validCc.Count -eq 0) { return $false }
 
-    $password = ''
-    if ($script:emailPasswordEnv) {
-        $password = [string][Environment]::GetEnvironmentVariable($script:emailPasswordEnv)
-    }
-    $smtpHasAuth = (-not $script:emailCredentialUser) -or (-not [string]::IsNullOrWhiteSpace($password))
-    $useSmtp = (-not [string]::IsNullOrWhiteSpace($script:emailSmtpHost)) -and
-               (-not [string]::IsNullOrWhiteSpace($script:emailFrom)) -and
-               $smtpHasAuth
+    $smtpIssues = @(Get-SmtpValidationIssues)
+    $useSmtp = $smtpIssues.Count -eq 0
 
     if (-not $useSmtp) {
+        if ([string]$env:GITHUB_ACTIONS -eq 'true') {
+            throw ("SMTP validation failed: " + ($smtpIssues -join '; '))
+        }
         if (Test-OutlookAvailable) {
             Write-Host 'cascade-merge:email-delivery=outlook'
-            return (Send-OutlookMail -To $validTo -Subject $Subject -Body $Body -Attachments $Attachments -Cc $validCc)
+            $sent = Send-OutlookMail -To $validTo -Subject $Subject -Body $Body -Attachments $Attachments -Cc $validCc
+            if ($sent) { $script:lastEmailDeliveryMode = 'outlook' }
+            return $sent
         }
-        throw 'No usable SMTP credentials and Outlook is not available on this machine.'
+        throw ("SMTP validation failed and Outlook is unavailable: " + ($smtpIssues -join '; '))
     }
 
     Write-Host 'cascade-merge:email-delivery=smtp'
@@ -2821,10 +2937,15 @@ function Send-CascadeMergeMail {
         $client = New-Object -TypeName System.Net.Mail.SmtpClient -ArgumentList $script:emailSmtpHost, ([int]$script:emailSmtpPort)
         $client.EnableSsl = [bool]$script:emailUseSsl
         $client.Timeout = 30000
+        $password = ''
+        if ($script:emailPasswordEnv) {
+            $password = [string][Environment]::GetEnvironmentVariable($script:emailPasswordEnv)
+        }
         if ($script:emailCredentialUser -and $password) {
             $client.Credentials = New-Object -TypeName System.Net.NetworkCredential -ArgumentList $script:emailCredentialUser, $password
         }
         $client.Send($mail)
+        $script:lastEmailDeliveryMode = 'smtp'
         return $true
     }
     finally {
@@ -2841,13 +2962,21 @@ function Test-EmailReady {
         return $false
     }
     if (-not $script:emailEnabled) { return $false }
-    if ([string]::IsNullOrWhiteSpace($script:emailSmtpHost) -or [string]::IsNullOrWhiteSpace($script:emailFrom)) {
+    $smtpIssues = @(Get-SmtpValidationIssues)
+    if ($smtpIssues.Count -gt 0) {
+        $detail = ($smtpIssues -join '; ')
+        if ([string]$env:GITHUB_ACTIONS -eq 'true') {
+            Write-Host ("::warning::email.enabled is true but SMTP configuration is incomplete: $detail")
+            Write-Log -Label 'email-skipped-config' -Object @{ kind = $Kind; branch = $Branch; source = $Source; reason = $detail }
+            return $false
+        }
         if (Test-OutlookAvailable) {
+            Write-Host ("::warning::SMTP configuration is incomplete ($detail); falling back to Outlook delivery.")
             Write-Host 'cascade-merge:email-delivery=outlook'
             return $true
         }
-        Write-Host "::warning::email.enabled is true but no sender/host could be resolved and Outlook is unavailable; set email.from/smtpHost, CASCADE_MERGE_EMAIL_FROM/CASCADE_MERGE_SMTP_HOST, or a real git user.email"
-        Write-Log -Label 'email-skipped-config' -Object @{ kind = $Kind; branch = $Branch; source = $Source; reason = 'smtpHost/from missing and Outlook unavailable' }
+        Write-Host ("::warning::email.enabled is true but SMTP configuration is incomplete and Outlook is unavailable: $detail")
+        Write-Log -Label 'email-skipped-config' -Object @{ kind = $Kind; branch = $Branch; source = $Source; reason = $detail }
         return $false
     }
     return $true
@@ -2940,16 +3069,26 @@ function Send-ConflictEmail {
         }
     }
 
-    $triggeredPrOwner = Get-TriggeredPrOwnerEmail
-    if (Test-EmailAddress $triggeredPrOwner) {
-        $triggeredPrOwner = $triggeredPrOwner.Trim()
-        if (@($toList | Where-Object { $_ -ieq $triggeredPrOwner }).Count -eq 0) { $toList.Add($triggeredPrOwner) }
+    $prOwnerInfo = Resolve-TriggeredPrOwnerRecipient
+    if ($prOwnerInfo.warning) { Write-Host ("::warning::" + $prOwnerInfo.warning) }
+    if (Test-DeliverableEmailAddress $prOwnerInfo.email) {
+        $candidate = ([string]$prOwnerInfo.email).Trim()
+        if (@($toList | Where-Object { $_ -ieq $candidate }).Count -eq 0) { $toList.Add($candidate) }
+        Write-EmailRecipientStatus -Kind 'conflict' -Info $prOwnerInfo -Status 'resolved'
+    }
+    else {
+        Write-EmailRecipientStatus -Kind 'conflict' -Info $prOwnerInfo -Status 'missing' -Reason $(if ($prOwnerInfo.warning) { [string]$prOwnerInfo.warning } else { 'not resolved' })
     }
 
-    $runner = Get-RunnerEmail
-    if (Test-EmailAddress $runner) {
-        $runner = $runner.Trim()
-        if (@($toList | Where-Object { $_ -ieq $runner }).Count -eq 0) { $toList.Add($runner) }
+    $runnerInfo = Resolve-WorkflowRunnerRecipient
+    if ($runnerInfo.warning) { Write-Host ("::warning::" + $runnerInfo.warning) }
+    if (Test-DeliverableEmailAddress $runnerInfo.email) {
+        $candidate = ([string]$runnerInfo.email).Trim()
+        if (@($toList | Where-Object { $_ -ieq $candidate }).Count -eq 0) { $toList.Add($candidate) }
+        Write-EmailRecipientStatus -Kind 'conflict' -Info $runnerInfo -Status 'resolved'
+    }
+    else {
+        Write-EmailRecipientStatus -Kind 'conflict' -Info $runnerInfo -Status 'missing' -Reason $(if ($runnerInfo.warning) { [string]$runnerInfo.warning } else { 'not resolved' })
     }
     if ($toList.Count -eq 0) {
         Write-Host "::warning::no recipient for conflict email ($Source -> $Branch); set email.recipients or email.defaultRecipient"
@@ -2994,6 +3133,10 @@ function Send-ConflictEmail {
         '',
         (Get-SyncSummaryMarkdown)
     )
+    $runUrl = Get-WorkflowRunUrl
+    if (-not [string]::IsNullOrWhiteSpace($runUrl)) {
+        $lines += @('', "Workflow run and full report artifacts: $runUrl")
+    }
     $body = $lines -join "`n"
 
     $attachments = New-Object System.Collections.Generic.List[string]
@@ -3009,6 +3152,8 @@ function Send-ConflictEmail {
     catch {
         Write-Host "::warning::conflict email failed for $Branch`: $($_.Exception.Message)"
         Write-Log -Label 'email-failed' -Object @{ kind = 'conflict'; branch = $Branch; source = $Source; to = $to; cc = $cc; error = $_.Exception.Message }
+        if (Test-AddressInList -List @($toList) -Address $prOwnerInfo.email) { Write-EmailRecipientStatus -Kind 'conflict' -Info $prOwnerInfo -Status 'failed' -Reason $_.Exception.Message }
+        if (Test-AddressInList -List @($toList) -Address $runnerInfo.email) { Write-EmailRecipientStatus -Kind 'conflict' -Info $runnerInfo -Status 'failed' -Reason $_.Exception.Message }
         $script:emailsFailed++
         return
     }
@@ -3018,9 +3163,19 @@ function Send-ConflictEmail {
         return
     }
     $ccText = if (@($cc).Count -gt 0) { " (cc: $(@($cc) -join ', '))" } else { '' }
-    Write-Host "cascade-merge:email=sent conflict $sentKey -> $to$ccText"
-    $script:emailsSent++
-    Write-Log -Label 'email-sent' -Object @{ kind = 'conflict'; branch = $Branch; source = $Source; to = $to; cc = $cc; attachments = @($attachments) }
+    if ($script:lastEmailDeliveryMode -eq 'smtp') {
+        Write-Host "cascade-merge:email=sent conflict $sentKey -> $to$ccText"
+        if (Test-AddressInList -List @($toList) -Address $prOwnerInfo.email) { Write-EmailRecipientStatus -Kind 'conflict' -Info $prOwnerInfo -Status 'sent' }
+        if (Test-AddressInList -List @($toList) -Address $runnerInfo.email) { Write-EmailRecipientStatus -Kind 'conflict' -Info $runnerInfo -Status 'sent' }
+        $script:emailsSent++
+        Write-Log -Label 'email-sent' -Object @{ kind = 'conflict'; branch = $Branch; source = $Source; to = $to; cc = $cc; attachments = @($attachments); delivery = 'smtp' }
+    }
+    else {
+        Write-Host "cascade-merge:email=queued conflict $sentKey -> $to$ccText"
+        if (Test-AddressInList -List @($toList) -Address $prOwnerInfo.email) { Write-EmailRecipientStatus -Kind 'conflict' -Info $prOwnerInfo -Status 'queued' -Reason 'SMTP confirmation unavailable (non-SMTP transport)' }
+        if (Test-AddressInList -List @($toList) -Address $runnerInfo.email) { Write-EmailRecipientStatus -Kind 'conflict' -Info $runnerInfo -Status 'queued' -Reason 'SMTP confirmation unavailable (non-SMTP transport)' }
+        Write-Log -Label 'email-queued' -Object @{ kind = 'conflict'; branch = $Branch; source = $Source; to = $to; cc = $cc; attachments = @($attachments); delivery = $script:lastEmailDeliveryMode }
+    }
     try { Set-NodeState -Branch $Branch -Fields @{ emailSentFor = $sentKey; emailSentTo = $to } }
     catch { Write-Host "::warning::could not record conflict email state for $Branch`: $($_.Exception.Message)" }
 }
@@ -3086,15 +3241,32 @@ function Send-SummaryEmail {
         $seen[$script:emailDefaultRecipient.ToLower()] = $true
         $recipients.Add($script:emailDefaultRecipient.Trim())
     }
-    $runner = Get-RunnerEmail
-    if ((Test-EmailAddress $runner) -and -not $seen.ContainsKey($runner.Trim().ToLower())) {
-        $seen[$runner.Trim().ToLower()] = $true
-        $recipients.Add($runner.Trim())
+    $runnerInfo = Resolve-WorkflowRunnerRecipient
+    if ($runnerInfo.warning) { Write-Host ("::warning::" + $runnerInfo.warning) }
+    if (Test-DeliverableEmailAddress $runnerInfo.email) {
+        $runner = ([string]$runnerInfo.email).Trim()
+        if (-not $seen.ContainsKey($runner.ToLower())) {
+            $seen[$runner.ToLower()] = $true
+            $recipients.Add($runner)
+        }
+        Write-EmailRecipientStatus -Kind 'summary' -Info $runnerInfo -Status 'resolved'
     }
-    $triggeredPrOwner = Get-TriggeredPrOwnerEmail
-    if ((Test-EmailAddress $triggeredPrOwner) -and -not $seen.ContainsKey($triggeredPrOwner.Trim().ToLower())) {
-        $seen[$triggeredPrOwner.Trim().ToLower()] = $true
-        $recipients.Add($triggeredPrOwner.Trim())
+    else {
+        Write-EmailRecipientStatus -Kind 'summary' -Info $runnerInfo -Status 'missing' -Reason $(if ($runnerInfo.warning) { [string]$runnerInfo.warning } else { 'not resolved' })
+    }
+
+    $prOwnerInfo = Resolve-TriggeredPrOwnerRecipient
+    if ($prOwnerInfo.warning) { Write-Host ("::warning::" + $prOwnerInfo.warning) }
+    if (Test-DeliverableEmailAddress $prOwnerInfo.email) {
+        $owner = ([string]$prOwnerInfo.email).Trim()
+        if (-not $seen.ContainsKey($owner.ToLower())) {
+            $seen[$owner.ToLower()] = $true
+            $recipients.Add($owner)
+        }
+        Write-EmailRecipientStatus -Kind 'summary' -Info $prOwnerInfo -Status 'resolved'
+    }
+    else {
+        Write-EmailRecipientStatus -Kind 'summary' -Info $prOwnerInfo -Status 'missing' -Reason $(if ($prOwnerInfo.warning) { [string]$prOwnerInfo.warning } else { 'not resolved' })
     }
     if ((Test-EmailAddress $script:emailFrom) -and -not $seen.ContainsKey($script:emailFrom.Trim().ToLower())) {
         $seen[$script:emailFrom.Trim().ToLower()] = $true
@@ -3130,6 +3302,10 @@ function Send-SummaryEmail {
     else {
         $lines += @('A copy of the run summary is attached.', '')
     }
+    $runUrl = Get-WorkflowRunUrl
+    if (-not [string]::IsNullOrWhiteSpace($runUrl)) {
+        $lines += @("Workflow run and full report artifacts: $runUrl", '')
+    }
     if ($hasFailures) {
         $lines += @('A failed branch was left unchanged and nothing was pushed for it. See the summary and the attached report for the conflict, test or push details.', '')
     }
@@ -3150,6 +3326,8 @@ function Send-SummaryEmail {
     catch {
         Write-Host "::warning::summary email failed: $($_.Exception.Message)"
         Write-Log -Label 'email-failed' -Object @{ kind = 'summary'; runId = $script:runId; to = @($recipients); cc = $ccRecipients; error = $_.Exception.Message }
+        if (Test-AddressInList -List @($recipients) -Address $prOwnerInfo.email) { Write-EmailRecipientStatus -Kind 'summary' -Info $prOwnerInfo -Status 'failed' -Reason $_.Exception.Message }
+        if (Test-AddressInList -List @($recipients) -Address $runnerInfo.email) { Write-EmailRecipientStatus -Kind 'summary' -Info $runnerInfo -Status 'failed' -Reason $_.Exception.Message }
         $script:emailsFailed++
         return
     }
@@ -3159,9 +3337,19 @@ function Send-SummaryEmail {
         return
     }
     $ccText = if (@($ccRecipients).Count -gt 0) { " (cc: $(@($ccRecipients) -join ', '))" } else { '' }
-    Write-Host "cascade-merge:email=sent summary -> $(@($recipients) -join ', ')$ccText"
-    $script:emailsSent++
-    Write-Log -Label 'email-sent' -Object @{ kind = 'summary'; runId = $script:runId; to = @($recipients); cc = $ccRecipients; attachments = @($attachments) }
+    if ($script:lastEmailDeliveryMode -eq 'smtp') {
+        Write-Host "cascade-merge:email=sent summary -> $(@($recipients) -join ', ')$ccText"
+        if (Test-AddressInList -List @($recipients) -Address $prOwnerInfo.email) { Write-EmailRecipientStatus -Kind 'summary' -Info $prOwnerInfo -Status 'sent' }
+        if (Test-AddressInList -List @($recipients) -Address $runnerInfo.email) { Write-EmailRecipientStatus -Kind 'summary' -Info $runnerInfo -Status 'sent' }
+        $script:emailsSent++
+        Write-Log -Label 'email-sent' -Object @{ kind = 'summary'; runId = $script:runId; to = @($recipients); cc = $ccRecipients; attachments = @($attachments); delivery = 'smtp' }
+    }
+    else {
+        Write-Host "cascade-merge:email=queued summary -> $(@($recipients) -join ', ')$ccText"
+        if (Test-AddressInList -List @($recipients) -Address $prOwnerInfo.email) { Write-EmailRecipientStatus -Kind 'summary' -Info $prOwnerInfo -Status 'queued' -Reason 'SMTP confirmation unavailable (non-SMTP transport)' }
+        if (Test-AddressInList -List @($recipients) -Address $runnerInfo.email) { Write-EmailRecipientStatus -Kind 'summary' -Info $runnerInfo -Status 'queued' -Reason 'SMTP confirmation unavailable (non-SMTP transport)' }
+        Write-Log -Label 'email-queued' -Object @{ kind = 'summary'; runId = $script:runId; to = @($recipients); cc = $ccRecipients; attachments = @($attachments); delivery = $script:lastEmailDeliveryMode }
+    }
     try {
         if ($script:runState) {
             $script:runState.summaryEmailSentFor = $sentKey
@@ -4165,6 +4353,23 @@ try {
                 Write-Host "::warning::config/cascade-merge.json malformed; using defaults"
             }
         }
+    }
+
+    $envCredentialUser = ([string]$env:CASCADE_MERGE_EMAIL_CREDENTIAL_USER).Trim()
+    if (Test-EmailAddress $envCredentialUser) {
+        $script:emailCredentialUser = $envCredentialUser
+    }
+    $envDefaultRecipient = ([string]$env:CASCADE_MERGE_DEFAULT_RECIPIENT).Trim()
+    if (Test-EmailAddress $envDefaultRecipient) {
+        $script:emailDefaultRecipient = $envDefaultRecipient
+    }
+    $envRunnerEmail = ([string]$env:CASCADE_MERGE_WORKFLOW_RUNNER_EMAIL).Trim()
+    if (([string]$env:GITHUB_ACTIONS -eq 'true') -and -not [string]::IsNullOrWhiteSpace($envRunnerEmail) -and -not (Test-DeliverableEmailAddress $envRunnerEmail)) {
+        Write-Host "::warning::CASCADE_MERGE_WORKFLOW_RUNNER_EMAIL is not a deliverable email address; it will be ignored."
+    }
+    $envPrOwnerEmail = ([string]$env:CASCADE_MERGE_PR_OWNER_EMAIL).Trim()
+    if (([string]$env:GITHUB_ACTIONS -eq 'true') -and -not [string]::IsNullOrWhiteSpace($envPrOwnerEmail) -and -not (Test-DeliverableEmailAddress $envPrOwnerEmail)) {
+        Write-Host "::warning::CASCADE_MERGE_PR_OWNER_EMAIL is not a deliverable email address; it will be ignored."
     }
 
     # Fill any email setting the person left empty (git identity, MX lookup) after config load.
