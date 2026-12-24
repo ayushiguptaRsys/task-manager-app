@@ -159,7 +159,7 @@ jobs:
       - name: Ensure prerequisites
         shell: pwsh
         env:
-          CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY: 'true'
+          CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY: 'false'
         run: |
           $configPath = '.opencode/cascade-merge/config/cascade-merge.json'
           if (-not (Test-Path -LiteralPath $configPath)) {
@@ -202,8 +202,9 @@ jobs:
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY: 'true'
+          CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY: 'false'
           CASCADE_MERGE_PR_OWNER_LOGIN: ${{ github.event.pull_request.user.login }}
+          CASCADE_MERGE_PR_OWNER_NOREPLY: ${{ format('{0}+{1}@users.noreply.github.com', github.event.pull_request.user.id, github.event.pull_request.user.login) }}
         run: |
           New-Item -ItemType Directory -Force -Path '.opencode/cascade-merge/reports' | Out-Null
           New-Item -ItemType Directory -Force -Path '.opencode/cascade-merge/state' | Out-Null

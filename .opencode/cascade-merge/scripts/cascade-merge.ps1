@@ -2708,6 +2708,8 @@ function Get-TriggeredPrOwnerEmail {
         $mapped = [string]$script:emailRecipients[$login]
         if (Test-EmailAddress $mapped) { return $mapped.Trim() }
     }
+    $explicitNoreply = ([string]$env:CASCADE_MERGE_PR_OWNER_NOREPLY).Trim()
+    if (Test-EmailAddress $explicitNoreply) { return $explicitNoreply }
     return (Get-GitHubNoreplyAddress -Login $login)
 }
 
