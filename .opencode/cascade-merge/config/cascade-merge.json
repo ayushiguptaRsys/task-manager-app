@@ -4,7 +4,7 @@
   "mergeTimeoutMinutes": 10,
   "testCommand": "npm run build",
   "useTestCommand": true,
-  "syncMode": "pr-only",
+  "syncMode": "both",
   "exclude": [],
   "excludePatterns": [],
   "excludePRs": ["9"],
