@@ -114,6 +114,7 @@ Automatic GitHub runs are triggered by merged pull requests:
 - workflow trigger: `pull_request` with `types: [closed]`
 - job condition: `github.event.pull_request.merged == true`
 - manual runs remain available through `workflow_dispatch`.
+- manual (`workflow_dispatch`) runs use the selected workflow branch checkout, so that branch's `config/cascade-merge.json` is applied for all settings (for example `mainBranch`, `syncMode`, `exclude`, `excludePatterns`, and `excludePRs`).
 
 For GitHub runs, `state/` and `reports/` are persisted as workflow artifacts. Resume mode restores the previous run's state artifact before invoking the script.
 
