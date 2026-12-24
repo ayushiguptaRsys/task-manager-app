@@ -1,0 +1,27 @@
+{
+  "testTimeoutMinutes": 30,
+  "testParallel": 4,
+  "mergeTimeoutMinutes": 10,
+  "testCommand": "npm run build",
+  "useTestCommand": true,
+  "syncMode": "both",
+  "exclude": [],
+  "excludePatterns": [],
+  "excludePRs": ["9"],
+  "skipPrefixes": ["Backup"],
+  "mainBranch": "main",
+  "releasePrefix": "Release-*",
+  "reportEnabled": true,
+  "reportTitle": "Cascade Merge Report",
+  "reportFile": "cascade-merge-report.md",
+  "reportDateWise": true,
+  "email": {
+    "enabled": true,
+    "defaultRecipient": "ayushi.gupta@rsystems.com",
+    "sendSummaryReport": true,
+    "cc": [],
+    "recipients": {
+      "ayushiguptaRsys": "ayushi.gupta@rsystems.com"
+    }
+  }
+}
