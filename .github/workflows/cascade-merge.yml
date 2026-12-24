@@ -41,7 +41,7 @@ jobs:
       - name: Check out config branch
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch || github.event.pull_request.base.ref || github.ref_name }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref || github.ref_name }}
           fetch-depth: 1
 
       - name: Resolve configured default branch
@@ -61,15 +61,19 @@ jobs:
             Write-Host "::error::mainBranch is missing from $configPath"
             exit 1
           }
+          $cascadeBranch = $branch
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and -not [string]::IsNullOrWhiteSpace($env:GITHUB_REF_NAME)) {
+            $cascadeBranch = $env:GITHUB_REF_NAME
+          }
           $shouldRun = $true
           if ($env:GITHUB_EVENT_NAME -eq 'pull_request' -and
               -not [string]::Equals($env:CASCADE_MERGE_PR_BASE_BRANCH, $branch, [System.StringComparison]::OrdinalIgnoreCase)) {
             Write-Host "::notice::Skipping Cascade Merge: PR base '$env:CASCADE_MERGE_PR_BASE_BRANCH' does not match configured mainBranch '$branch'."
             $shouldRun = $false
           }
-          "cascade_branch=$branch" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "cascade_branch=$cascadeBranch" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "should_run=$($shouldRun.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "cascade-merge:workflow-config=loaded path=$configPath mainBranch=$branch shouldRun=$shouldRun"
+          Write-Host "cascade-merge:workflow-config=loaded path=$configPath mainBranch=$branch cascadeBranch=$cascadeBranch shouldRun=$shouldRun"
 
   sync:
     needs: resolve-config
