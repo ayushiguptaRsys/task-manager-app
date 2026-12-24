@@ -202,7 +202,138 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config core.autocrlf false
 
+
       - name: Resolve PR owner notification target
+        id: pr-owner
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_PR_OWNER_LOGIN: ${{ github.event.pull_request.user.login }}
+          EVENT_PR_OWNER_ID: ${{ github.event.pull_request.user.id }}
+          PR_NUMBER_INPUT: ${{ inputs.pr_number }}
+          RUNNER_LOGIN: ${{ github.actor }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $login = ''
+          $userId = ''
+          $ownerEmail = ''
+          $runnerEmail = ''
+          $prNumber = ''
+
+          function Test-DeliverableEmail([string]$value) {
+            if ([string]::IsNullOrWhiteSpace($value)) { return $false }
+
+            $candidate = $value.Trim()
+
+            if ($candidate -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') {
+              return $false
+            }
+
+            if ($candidate -match 'users\.noreply\.github\.com$') {
+              return $false
+            }
+
+            if ($candidate -match 'github-actions\[bot\]|^actions@') {
+              return $false
+            }
+
+            return $true
+          }
+
+          # Read notification recipients from existing configuration
+          $configPath = '.opencode/cascade-merge/config/cascade-merge.json'
+          $recipientMap = @{}
+
+          if (Test-Path -LiteralPath $configPath) {
+            $cfg = Get-Content -LiteralPath $configPath -Raw |
+              ConvertFrom-Json
+
+            if ($cfg.email -and $cfg.email.recipients) {
+              foreach ($prop in $cfg.email.recipients.PSObject.Properties) {
+                $recipientMap[[string]$prop.Name] = [string]$prop.Value
+              }
+            }
+          }
+
+          # Resolve PR owner
+          if ($env:EVENT_NAME -eq 'pull_request') {
+            $login = $env:EVENT_PR_OWNER_LOGIN
+            $userId = $env:EVENT_PR_OWNER_ID
+            $prNumber = $env:EVENT_PR_NUMBER
+          }
+          elseif (-not [string]::IsNullOrWhiteSpace($env:PR_NUMBER_INPUT)) {
+
+            $prNumber = $env:PR_NUMBER_INPUT.Trim()
+
+            if ($prNumber -notmatch '^\d+$') {
+              throw "Invalid PR number: $prNumber"
+            }
+
+            $pr = gh api "repos/$env:GITHUB_REPOSITORY/pulls/$prNumber" |
+              ConvertFrom-Json
+
+            if ($LASTEXITCODE -ne 0 -or $null -eq $pr.user) {
+              throw "Could not resolve PR owner for PR #$prNumber"
+            }
+
+            $login = [string]$pr.user.login
+            $userId = [string]$pr.user.id
+          }
+
+          # Resolve PR owner email from configuration
+          if ($login -and $recipientMap.ContainsKey($login)) {
+            $candidate = $recipientMap[$login]
+
+            if (Test-DeliverableEmail $candidate) {
+              $ownerEmail = $candidate.Trim()
+            }
+            else {
+              Write-Warning "Invalid email mapping for PR owner: $login"
+            }
+          }
+
+          # Resolve workflow runner email independently
+          $runnerLogin = $env:RUNNER_LOGIN
+
+          if ($runnerLogin -and $recipientMap.ContainsKey($runnerLogin)) {
+            $candidate = $recipientMap[$runnerLogin]
+
+            if (Test-DeliverableEmail $candidate) {
+              $runnerEmail = $candidate.Trim()
+            }
+            else {
+              Write-Warning "Invalid email mapping for runner: $runnerLogin"
+            }
+          }
+
+          # Report resolution
+          Write-Host "PR Number: $prNumber"
+          Write-Host "PR Owner Login: $login"
+          Write-Host "PR Owner ID: $userId"
+          Write-Host "PR Owner Email: $(if ($ownerEmail) {'Resolved'} else {'Not available'})"
+          Write-Host "Workflow Runner: $runnerLogin"
+          Write-Host "Runner Email: $(if ($runnerEmail) {'Resolved'} else {'Not available'})"
+
+          if ($login -and -not $ownerEmail) {
+            Write-Host "::warning::No PR owner email mapping found for '$login'."
+          }
+
+          if ($runnerLogin -and -not $runnerEmail) {
+            Write-Host "::warning::No workflow runner email mapping found for '$runnerLogin'."
+          }
+
+          if (-not $login) {
+            Write-Host "::notice::No PR owner available. Only runner notification can be considered."
+          }
+
+          "login=$login" >> $env:GITHUB_OUTPUT
+          "owner_id=$userId" >> $env:GITHUB_OUTPUT
+          "owner_email=$ownerEmail" >> $env:GITHUB_OUTPUT
+          "runner_email=$runnerEmail" >> $env:GITHUB_OUTPUT
         id: pr-owner
         shell: pwsh
         env:
