@@ -18,7 +18,7 @@ on:
         description: Optional PR number to notify directly on manual runs
         required: false
         type: string
-        default: ''
+        default: ""
 
 permissions:
   contents: write
@@ -91,11 +91,11 @@ jobs:
         run: |
           $mode = '${{ inputs.mode }}'
           if ([string]::IsNullOrWhiteSpace($mode)) { $mode = 'run' }
-          $args = ''
-          if ($mode -eq 'resume') { $args = '-Resume' }
-          elseif ($mode -eq 'fresh') { $args = '-Fresh' }
+          $scriptArgs = ''
+          if ($mode -eq 'resume') { $scriptArgs = '-Resume' }
+          elseif ($mode -eq 'fresh') { $scriptArgs = '-Fresh' }
           "mode=$mode" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "script_args=$args" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "script_args=$scriptArgs" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Find previous completed cascade run
         id: previous-run
@@ -164,7 +164,7 @@ jobs:
       - name: Ensure prerequisites
         shell: pwsh
         env:
-          CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY: 'false'
+          CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY: "false"
         run: |
           $configPath = '.opencode/cascade-merge/config/cascade-merge.json'
           if (-not (Test-Path -LiteralPath $configPath)) {
@@ -181,7 +181,7 @@ jobs:
             exit 1
           }
 
-          Write-Host "cascade-merge:notification-mode=github-only config=$configPath"
+          Write-Host "cascade-merge:notification-mode=smtp-enabled config=$configPath"
 
       - name: Set up Node.js
         if: hashFiles('package.json') != ''
@@ -207,104 +207,127 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_PR_OWNER_LOGIN: ${{ github.event.pull_request.user.login }}
+          EVENT_PR_OWNER_ID: ${{ github.event.pull_request.user.id }}
           PR_NUMBER_INPUT: ${{ inputs.pr_number }}
+          RUNNER_LOGIN: ${{ github.actor }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
+          $ErrorActionPreference = 'Stop'
+
           $login = ''
           $userId = ''
           $ownerEmail = ''
           $runnerEmail = ''
           $prNumber = ''
-          $runnerLogin = '${{ github.actor }}'
 
           function Test-DeliverableEmail([string]$value) {
             if ([string]::IsNullOrWhiteSpace($value)) { return $false }
+
             $candidate = $value.Trim()
-            if ($candidate -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') { return $false }
-            if ($candidate -match 'users\.noreply\.github\.com$') { return $false }
-            if ($candidate -match 'github-actions\[bot\]|^actions@') { return $false }
+
+            if ($candidate -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') {
+              return $false
+            }
+
+            if ($candidate -match 'users\.noreply\.github\.com$') {
+              return $false
+            }
+
+            if ($candidate -match 'github-actions\[bot\]|^actions@') {
+              return $false
+            }
+
             return $true
           }
 
           $configPath = '.opencode/cascade-merge/config/cascade-merge.json'
           $recipientMap = @{}
+
           if (Test-Path -LiteralPath $configPath) {
-            try {
-              $cfg = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
-              if ($cfg -and $cfg.email -and $cfg.email.recipients) {
-                foreach ($prop in $cfg.email.recipients.PSObject.Properties) {
-                  $recipientMap[[string]$prop.Name] = [string]$prop.Value
-                }
+            $cfg = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+
+            if ($cfg.email -and $cfg.email.recipients) {
+              foreach ($prop in $cfg.email.recipients.PSObject.Properties) {
+                $recipientMap[[string]$prop.Name] = [string]$prop.Value
               }
-            }
-            catch {
-              Write-Host "::warning::Could not parse $configPath while resolving notification recipients."
             }
           }
 
-          if ('${{ github.event_name }}' -eq 'pull_request') {
-            $login = '${{ github.event.pull_request.user.login }}'
-            $userId = '${{ github.event.pull_request.user.id }}'
-            $prNumber = '${{ github.event.pull_request.number }}'
+          if ($env:EVENT_NAME -eq 'pull_request') {
+            $login = $env:EVENT_PR_OWNER_LOGIN
+            $userId = $env:EVENT_PR_OWNER_ID
+            $prNumber = $env:EVENT_PR_NUMBER
           }
           elseif (-not [string]::IsNullOrWhiteSpace($env:PR_NUMBER_INPUT)) {
             $prNumber = $env:PR_NUMBER_INPUT.Trim()
-            $pr = gh api "repos/${{ github.repository }}/pulls/$prNumber" | ConvertFrom-Json
-            if ($null -ne $pr -and $null -ne $pr.user) {
-              $login = [string]$pr.user.login
-              $userId = [string]$pr.user.id
+
+            if ($prNumber -notmatch '^\d+$') {
+              throw "Invalid PR number: $prNumber"
             }
+
+            $prResponse = gh api "repos/$env:GITHUB_REPOSITORY/pulls/$prNumber"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not retrieve PR #$prNumber from GitHub."
+            }
+
+            $pr = $prResponse | ConvertFrom-Json
+
+            if ($null -eq $pr.user) {
+              throw "Could not resolve PR owner for PR #$prNumber"
+            }
+
+            $login = [string]$pr.user.login
+            $userId = [string]$pr.user.id
           }
 
-          if (-not [string]::IsNullOrWhiteSpace($login) -and $recipientMap.ContainsKey($login)) {
-            $mappedOwner = [string]$recipientMap[$login]
-            if (Test-DeliverableEmail $mappedOwner) {
-              $ownerEmail = $mappedOwner.Trim()
+          if ($login -and $recipientMap.ContainsKey($login)) {
+            $candidate = $recipientMap[$login]
+
+            if (Test-DeliverableEmail $candidate) {
+              $ownerEmail = $candidate.Trim()
             }
             else {
-              Write-Host "::warning::email.recipients['$login'] is not a deliverable address in cascade-merge config."
+              Write-Warning "Invalid email mapping for PR owner: $login"
             }
           }
 
-          if ([string]::IsNullOrWhiteSpace($ownerEmail) -and -not [string]::IsNullOrWhiteSpace($prNumber)) {
-            $commits = @(gh api "repos/${{ github.repository }}/pulls/$prNumber/commits?per_page=100" | ConvertFrom-Json)
-            foreach ($commit in $commits) {
-              $candidate = ''
-              if ($null -ne $commit -and $null -ne $commit.commit -and $null -ne $commit.commit.author) {
-                $candidate = [string]$commit.commit.author.email
-              }
-              if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
-              $candidate = $candidate.Trim()
-              if (Test-DeliverableEmail $candidate) {
-                $ownerEmail = $candidate
-                break
-              }
-            }
-          }
+          $runnerLogin = $env:RUNNER_LOGIN
 
-          if (-not [string]::IsNullOrWhiteSpace($runnerLogin) -and $recipientMap.ContainsKey($runnerLogin)) {
-            $mappedRunner = [string]$recipientMap[$runnerLogin]
-            if (Test-DeliverableEmail $mappedRunner) {
-              $runnerEmail = $mappedRunner.Trim()
+          if ($runnerLogin -and $recipientMap.ContainsKey($runnerLogin)) {
+            $candidate = $recipientMap[$runnerLogin]
+
+            if (Test-DeliverableEmail $candidate) {
+              $runnerEmail = $candidate.Trim()
             }
             else {
-              Write-Host "::warning::email.recipients['$runnerLogin'] is not a deliverable address in cascade-merge config."
+              Write-Warning "Invalid email mapping for runner: $runnerLogin"
             }
           }
 
-          if ([string]::IsNullOrWhiteSpace($login)) {
-            Write-Host "::notice::PR owner could not be resolved from trigger payload. Manual runs can set optional input 'pr_number' to add that PR author explicitly."
+          Write-Host "PR Number: $prNumber"
+          Write-Host "PR Owner Login: $login"
+          Write-Host "PR Owner ID: $userId"
+          Write-Host "PR Owner Email: $(if ($ownerEmail) {'Resolved'} else {'Not available'})"
+          Write-Host "Workflow Runner: $runnerLogin"
+          Write-Host "Runner Email: $(if ($runnerEmail) {'Resolved'} else {'Not available'})"
+
+          if ($login -and -not $ownerEmail) {
+            Write-Host "::warning::No PR owner email mapping found for '$login'."
           }
-          else {
-            Write-Host "Resolved PR owner login: $login"
+
+          if ($runnerLogin -and -not $runnerEmail) {
+            Write-Host "::warning::No workflow runner email mapping found for '$runnerLogin'."
           }
-          if ([string]::IsNullOrWhiteSpace($ownerEmail) -and -not [string]::IsNullOrWhiteSpace($login)) {
-            Write-Host "::warning::No deliverable PR owner email found from PR commits. Configure email.recipients['$login'] in config for reliable direct delivery."
-          }
-          if ([string]::IsNullOrWhiteSpace($runnerEmail) -and -not [string]::IsNullOrWhiteSpace($runnerLogin)) {
-            Write-Host "::warning::No deliverable workflow runner email found. Configure email.recipients['$runnerLogin'] in config for reliable runner notifications."
+
+          if (-not $login) {
+            Write-Host "::notice::No PR owner available. Only runner notification can be considered."
           }
 
           "login=$login" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "owner_id=$userId" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "owner_email=$ownerEmail" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "runner_email=$runnerEmail" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
@@ -313,7 +336,7 @@ jobs:
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY: 'false'
+          CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY: "false"
           CASCADE_MERGE_SMTP_HOST: ${{ vars.CASCADE_MERGE_SMTP_HOST }}
           CASCADE_MERGE_EMAIL_FROM: ${{ vars.CASCADE_MERGE_EMAIL_FROM }}
           CASCADE_MERGE_EMAIL_CREDENTIAL_USER: ${{ vars.CASCADE_MERGE_EMAIL_CREDENTIAL_USER }}
@@ -327,13 +350,15 @@ jobs:
           New-Item -ItemType Directory -Force -Path '.opencode/cascade-merge/reports' | Out-Null
           New-Item -ItemType Directory -Force -Path '.opencode/cascade-merge/state' | Out-Null
           $runLog = '.opencode/cascade-merge/reports/workflow-cascade-merge.log'
-          $args = '${{ steps.mode.outputs.script_args }}'
-          if ([string]::IsNullOrWhiteSpace($args)) {
+          $scriptArgs = '${{ steps.mode.outputs.script_args }}'
+
+          if ([string]::IsNullOrWhiteSpace($scriptArgs)) {
             powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\.opencode\cascade-merge\scripts\cascade-merge-supervised.ps1 2>&1 | Tee-Object -FilePath $runLog
           }
           else {
-            powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\.opencode\cascade-merge\scripts\cascade-merge-supervised.ps1 $args 2>&1 | Tee-Object -FilePath $runLog
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\.opencode\cascade-merge\scripts\cascade-merge-supervised.ps1 $scriptArgs 2>&1 | Tee-Object -FilePath $runLog
           }
+
           $exitCode = $LASTEXITCODE
           if ($exitCode -ne 0) {
             $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
@@ -395,6 +420,7 @@ jobs:
           $dir = '.opencode/cascade-merge/conflict-logs'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           $hasConflictLog = $null -ne (Get-ChildItem -LiteralPath $dir -Recurse -File -Filter 'conflicts-*.log' -ErrorAction SilentlyContinue | Select-Object -First 1)
+
           if (-not $hasConflictLog) {
             $runLog = '.opencode/cascade-merge/reports/workflow-cascade-merge.log'
             $conflictSignals = @()
