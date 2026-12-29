@@ -255,6 +255,8 @@ GitHub `users.noreply.github.com` addresses are intentionally not treated as del
 
 - Local run: Outlook path (when available)
 - GitHub run: SMTP using repository secret/variable settings
+- GitHub workflow start/end notifications: optional Azure HTTP endpoint (`CASCADE_MERGE_AZURE_FUNCTION_URL`) called directly by the workflow
+- Azure workflow notifications send run status to resolved PR owner + workflow runner emails (plus `CASCADE_MERGE_DEFAULT_RECIPIENT` fallback when configured)
 - On `pull_request` workflow runs, the triggering PR owner login is provided and PR commit author email is resolved (when available) for direct delivery
 - On manual (`workflow_dispatch`) runs, `pr_number` is optional; provide it when you want the workflow to resolve that PR owner and PR commit author email
 - When the run has conflicts/failures, the run-summary email also attaches the conflict log (along with the summary report attachment when enabled)
@@ -264,6 +266,7 @@ For GitHub workflow runs, configure:
 - repository variable `CASCADE_MERGE_EMAIL_FROM`
 - repository variable `CASCADE_MERGE_EMAIL_CREDENTIAL_USER` (optional; required only when your SMTP server needs explicit auth user)
 - repository variable `CASCADE_MERGE_DEFAULT_RECIPIENT` (recommended fallback recipient)
+- repository variable `CASCADE_MERGE_AZURE_FUNCTION_URL` (optional; enables workflow start/end notifications through Azure)
 - repository secret `CASCADE_MERGE_SMTP_PASSWORD`
 
 Also map team GitHub logins to real mailboxes in `email.recipients` for reliable PR-owner/runner delivery.
