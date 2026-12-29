@@ -335,6 +335,51 @@ jobs:
           "owner_email=$ownerEmail" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "runner_email=$runnerEmail" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
+      - name: Notify workflow started (Azure)
+        if: always()
+        shell: pwsh
+        env:
+          AZURE_NOTIFY_URL: ${{ vars.CASCADE_MERGE_AZURE_FUNCTION_URL }}
+          TO_OWNER: ${{ steps.pr-owner.outputs.owner_email }}
+          TO_RUNNER: ${{ steps.pr-owner.outputs.runner_email }}
+          FALLBACK: ${{ vars.CASCADE_MERGE_DEFAULT_RECIPIENT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $to = @($env:TO_OWNER, $env:TO_RUNNER, $env:FALLBACK) |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Select-Object -Unique
+
+          if ($to.Count -eq 0) {
+            Write-Host "::warning::No recipients resolved for Azure workflow-start notification."
+            Write-Host "cascade-merge:azure-email=skipped start no-recipient"
+            exit 0
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:AZURE_NOTIFY_URL)) {
+            Write-Host "::warning::CASCADE_MERGE_AZURE_FUNCTION_URL is not set; skipping Azure workflow-start notification."
+            Write-Host "cascade-merge:azure-email=skipped start missing-url"
+            exit 0
+          }
+
+          $payload = @{
+            runId = "${{ github.run_id }}"
+            runUrl = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            notificationType = "workflow-start"
+            status = "started"
+            to = $to
+            subject = "Cascade Merge STARTED"
+            body = "Cascade merge workflow started for run ${{ github.run_id }}."
+          } | ConvertTo-Json -Depth 6
+
+          try {
+            Invoke-RestMethod -Method Post -Uri $env:AZURE_NOTIFY_URL -ContentType "application/json" -Body $payload | Out-Null
+            Write-Host "cascade-merge:azure-email=sent start -> $($to -join ', ')"
+          }
+          catch {
+            Write-Host "::warning::Azure workflow-start notification failed: $($_.Exception.Message)"
+            Write-Host "cascade-merge:azure-email=failed start"
+          }
+
       - name: Run cascade merge
         id: run-cascade-merge
         shell: pwsh
@@ -486,4 +531,58 @@ jobs:
           if (@($mailSkipped).Count -gt 0) {
             Write-Host "::warning::Cascade-merge reported notification issues:"
             $mailSkipped | ForEach-Object { Write-Host ("  " + [string]$_.Line) }
+          }
+
+      - name: Notify workflow completed (Azure)
+        if: always()
+        shell: pwsh
+        env:
+          AZURE_NOTIFY_URL: ${{ vars.CASCADE_MERGE_AZURE_FUNCTION_URL }}
+          TO_OWNER: ${{ steps.pr-owner.outputs.owner_email }}
+          TO_RUNNER: ${{ steps.pr-owner.outputs.runner_email }}
+          FALLBACK: ${{ vars.CASCADE_MERGE_DEFAULT_RECIPIENT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $status = "${{ job.status }}"
+          $to = @($env:TO_OWNER, $env:TO_RUNNER, $env:FALLBACK) |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Select-Object -Unique
+
+          if ($to.Count -eq 0) {
+            Write-Host "::warning::No recipients resolved for Azure workflow-end notification."
+            Write-Host "cascade-merge:azure-email=skipped end no-recipient"
+            exit 0
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:AZURE_NOTIFY_URL)) {
+            Write-Host "::warning::CASCADE_MERGE_AZURE_FUNCTION_URL is not set; skipping Azure workflow-end notification."
+            Write-Host "cascade-merge:azure-email=skipped end missing-url"
+            exit 0
+          }
+
+          $subject = if ($status -eq 'success') { 'Cascade Merge SUCCESS' } else { 'Cascade Merge FAILURE' }
+          $body = if ($status -eq 'success') {
+            "Cascade merge workflow completed successfully. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          }
+          else {
+            "Cascade merge workflow completed with status '$status'. Review run logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          }
+
+          $payload = @{
+            runId = "${{ github.run_id }}"
+            runUrl = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            notificationType = "workflow-end"
+            status = $status
+            to = $to
+            subject = $subject
+            body = $body
+          } | ConvertTo-Json -Depth 6
+
+          try {
+            Invoke-RestMethod -Method Post -Uri $env:AZURE_NOTIFY_URL -ContentType "application/json" -Body $payload | Out-Null
+            Write-Host "cascade-merge:azure-email=sent end($status) -> $($to -join ', ')"
+          }
+          catch {
+            Write-Host "::warning::Azure workflow-end notification failed: $($_.Exception.Message)"
+            Write-Host "cascade-merge:azure-email=failed end"
           }
