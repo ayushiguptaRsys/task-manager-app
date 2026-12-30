@@ -7,7 +7,7 @@
   "syncMode": "both",
   "exclude": [],
   "excludePatterns": [],
-  "excludePRs": ["9"],
+  "excludePRs": [],
   "skipPrefixes": ["Backup"],
   "mainBranch": "main",
   "releasePrefix": "Release-*",
