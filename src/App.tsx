@@ -47,6 +47,7 @@ function App({ initialActiveMenu = menuItems[0] }: AppProps) {
         <div className="sidebar-header">
           <p className="sidebar-title">Task Manager</p>
           <p className="sidebar-subtitle">Workspace</p>
+          <p>Dashboard Overview</p>
         </div>
         <nav aria-label="Sidebar menu">
           <ul className="sidebar-list">
