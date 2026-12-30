@@ -255,7 +255,7 @@ GitHub `users.noreply.github.com` addresses are intentionally not treated as del
 
 - Local run: Outlook path (when available)
 - GitHub run: Azure Communication Services Email via the `@azure/communication-email` SDK (single delivery path), sent by [scripts/send-cascade-email.cjs](C:/Users/Ayushi.Gupta/task-manager-app/.opencode/cascade-merge/scripts/send-cascade-email.cjs) from the workflow
-- GitHub workflow start/end notifications send a styled HTML email (status banner, conflict section, report snippet) to resolved PR owner + workflow runner emails (plus `CASCADE_MERGE_DEFAULT_RECIPIENT` fallback when configured)
+- GitHub workflow start/end notifications send a styled HTML email (status banner, conflict section, report snippet) to resolved PR owner + workflow runner emails (plus `CASCADE_MERGE_DEFAULT_RECIPIENT` fallback when configured). On manually dispatched runs there is no single triggering PR, so the resolver additionally resolves the owners of all open PRs in the repo and notifies them too (logged as `cascade-merge:recipient-source=pr-owners:<n>`)
 - Workflow-end notification attaches the full report plus conflict logs when available; attachments are size-capped and automatically dropped with a retry if ACS rejects the 10 MB payload limit
 - In GitHub workflow runs, script-level SMTP emails are disabled (`CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY=true`) so Azure is the single email delivery path
 - On `pull_request` workflow runs, the triggering PR owner login is provided and PR commit author email is resolved (when available) for direct delivery

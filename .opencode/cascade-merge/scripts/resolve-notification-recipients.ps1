@@ -215,6 +215,33 @@ if ($runnerLogin) {
   $runnerSource = $runnerResult.Source
 }
 
+# --- Resolve owners of open PRs ---------------------------------------------------
+# Manually dispatched runs have no single triggering PR, but the cascade processes
+# branches linked to open PRs. Resolve each open PR owner's email so they are
+# notified too. (Skipped for pull_request-triggered runs, which already resolve
+# their single PR owner above.)
+
+$prOwnerEmails = @()
+$prOwnerLogins = @()
+
+if ($env:EVENT_NAME -ne 'pull_request') {
+  try {
+    $response = gh api "repos/$env:GITHUB_REPOSITORY/pulls?state=open&per_page=20" 2>$null
+    if ($LASTEXITCODE -eq 0) {
+      foreach ($pr in @($response | ConvertFrom-Json | ForEach-Object { $_ })) {
+        $prLogin = [string]$pr.user.login
+        if ([string]::IsNullOrWhiteSpace($prLogin)) { continue }
+        $prResult = Resolve-UserEmail -userLogin $prLogin -isPrOwner $true -prNumber ([string]$pr.number) -map $recipientMap
+        if ($prResult.Email -and -not ($prOwnerEmails -contains $prResult.Email)) {
+          $prOwnerEmails += $prResult.Email
+          $prOwnerLogins += "$prLogin($($prResult.Source))"
+        }
+      }
+    }
+  }
+  catch { }
+}
+
 # --- Report -----------------------------------------------------------------------
 
 Write-Host "PR Owner Login: $login"
@@ -224,6 +251,7 @@ Write-Host "Workflow Runner: $runnerLogin"
 Write-Host "Runner Email: $(if ($runnerEmail) {"Resolved ($runnerSource)"} else {'Not available'})"
 Write-Host "cascade-merge:recipient-source=owner:$ownerSource"
 Write-Host "cascade-merge:recipient-source=runner:$runnerSource"
+Write-Host "cascade-merge:recipient-source=pr-owners:$($prOwnerEmails.Count)$(if ($prOwnerLogins.Count) { ' [' + ($prOwnerLogins -join ', ') + ']' })"
 
 if ($login -and -not $ownerEmail) {
   Write-Host "::warning::Could not resolve a deliverable email for PR owner '$login' (no recipients mapping and no usable GitHub email source)."
@@ -241,3 +269,4 @@ if (-not $login) {
 "owner_id=$userId" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 "owner_email=$ownerEmail" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 "runner_email=$runnerEmail" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+"pr_owner_emails=$($prOwnerEmails -join ';')" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
