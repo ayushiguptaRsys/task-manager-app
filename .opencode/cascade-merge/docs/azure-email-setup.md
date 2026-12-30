@@ -15,9 +15,10 @@ This is a one-time setup, done in the Azure portal and in the GitHub repository 
 - **Workflow completed**: sent when the run ends, with the run status, a summary report
   snippet, a highlighted conflict section when conflicts were detected, and the full
   report + conflict logs as attachments.
-- Recipients: the PR owner, the workflow initiator (both resolved from
-  `email.recipients` in `config/cascade-merge.json`), and the
-  `CASCADE_MERGE_DEFAULT_RECIPIENT` fallback when configured.
+- Recipients: the workflow initiator, the PR owner (on `pull_request` runs), the
+  owners of all open PRs (on manually dispatched runs), each resolved through
+  `email.recipients` in `config/cascade-merge.json` or automatic GitHub
+  resolution, and the `CASCADE_MERGE_DEFAULT_RECIPIENT` fallback when configured.
 
 ## Prerequisites
 

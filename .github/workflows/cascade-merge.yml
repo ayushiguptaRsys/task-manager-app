@@ -223,10 +223,11 @@ jobs:
           ACS_EMAIL_SENDER: ${{ vars.CASCADE_MERGE_ACS_SENDER }}
           TO_OWNER: ${{ steps.pr-owner.outputs.owner_email }}
           TO_RUNNER: ${{ steps.pr-owner.outputs.runner_email }}
+          TO_PR_OWNERS: ${{ steps.pr-owner.outputs.pr_owner_emails }}
           FALLBACK: ${{ vars.CASCADE_MERGE_DEFAULT_RECIPIENT }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $to = @($env:TO_OWNER, $env:TO_RUNNER, $env:FALLBACK) |
+          $to = @($env:TO_OWNER, $env:TO_RUNNER, $env:FALLBACK) + @($env:TO_PR_OWNERS -split ';') |
             Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
             Select-Object -Unique
 
@@ -428,12 +429,13 @@ jobs:
           ACS_EMAIL_SENDER: ${{ vars.CASCADE_MERGE_ACS_SENDER }}
           TO_OWNER: ${{ steps.pr-owner.outputs.owner_email }}
           TO_RUNNER: ${{ steps.pr-owner.outputs.runner_email }}
+          TO_PR_OWNERS: ${{ steps.pr-owner.outputs.pr_owner_emails }}
           FALLBACK: ${{ vars.CASCADE_MERGE_DEFAULT_RECIPIENT }}
         run: |
           $ErrorActionPreference = 'Stop'
           $status = "${{ job.status }}"
           $runUrl = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          $to = @($env:TO_OWNER, $env:TO_RUNNER, $env:FALLBACK) |
+          $to = @($env:TO_OWNER, $env:TO_RUNNER, $env:FALLBACK) + @($env:TO_PR_OWNERS -split ';') |
             Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
             Select-Object -Unique
 
