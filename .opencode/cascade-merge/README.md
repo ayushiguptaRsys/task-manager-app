@@ -114,6 +114,7 @@ Automatic GitHub runs are triggered by merged pull requests:
 - workflow trigger: `pull_request` with `types: [closed]`
 - job condition: `github.event.pull_request.merged == true`
 - manual runs remain available through `workflow_dispatch`.
+- manual (`workflow_dispatch`) runs use the selected workflow branch checkout, so that branch's `config/cascade-merge.json` is applied for all settings (for example `mainBranch`, `syncMode`, `exclude`, `excludePatterns`, and `excludePRs`).
 
 For GitHub runs, `state/` and `reports/` are persisted as workflow artifacts. Resume mode restores the previous run's state artifact before invoking the script.
 
@@ -253,20 +254,23 @@ GitHub `users.noreply.github.com` addresses are intentionally not treated as del
 ### 12.3 Sending path
 
 - Local run: Outlook path (when available)
-- GitHub run: SMTP using repository secret/variable settings
+- GitHub run: Azure Communication Services Email via the `@azure/communication-email` SDK (single delivery path), sent by [scripts/send-cascade-email.cjs](C:/Users/Ayushi.Gupta/task-manager-app/.opencode/cascade-merge/scripts/send-cascade-email.cjs) from the workflow
+- GitHub workflow start/end notifications send a styled HTML email (status banner, conflict section, report snippet) to resolved PR owner + workflow runner emails (plus `CASCADE_MERGE_DEFAULT_RECIPIENT` fallback when configured)
+- Workflow-end notification attaches the full report plus conflict logs when available; attachments are size-capped and automatically dropped with a retry if ACS rejects the 10 MB payload limit
+- In GitHub workflow runs, script-level SMTP emails are disabled (`CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY=true`) so Azure is the single email delivery path
 - On `pull_request` workflow runs, the triggering PR owner login is provided and PR commit author email is resolved (when available) for direct delivery
-- On manual (`workflow_dispatch`) runs, `pr_number` is optional; provide it when you want the workflow to resolve that PR owner and PR commit author email
+- On manual (`workflow_dispatch`) runs there is no PR context, so notifications go to the workflow runner (plus `CASCADE_MERGE_DEFAULT_RECIPIENT` fallback when configured)
 - When the run has conflicts/failures, the run-summary email also attaches the conflict log (along with the summary report attachment when enabled)
 
 For GitHub workflow runs, configure:
-- repository variable `CASCADE_MERGE_SMTP_HOST`
-- repository variable `CASCADE_MERGE_EMAIL_FROM`
-- repository variable `CASCADE_MERGE_EMAIL_CREDENTIAL_USER` (optional; required only when your SMTP server needs explicit auth user)
+- repository secret `CASCADE_MERGE_ACS_CONNECTION_STRING` (ACS connection string from the Azure portal; required for email delivery)
+- repository variable `CASCADE_MERGE_ACS_SENDER` (ACS MailFrom address, for example `DoNotReply@....azurecomm.net`)
 - repository variable `CASCADE_MERGE_DEFAULT_RECIPIENT` (recommended fallback recipient)
-- repository secret `CASCADE_MERGE_SMTP_PASSWORD`
+
+One-time Azure setup (Communication Services resource + email domain) is documented step by step in [docs/azure-email-setup.md](C:/Users/Ayushi.Gupta/task-manager-app/.opencode/cascade-merge/docs/azure-email-setup.md).
 
 Also map team GitHub logins to real mailboxes in `email.recipients` for reliable PR-owner/runner delivery.
-When SMTP config is incomplete, email sending is skipped with explicit warnings; merge/report/artifact behavior is unchanged.
+When the ACS connection string or sender is not configured, email sending is skipped with explicit warnings; merge/report/artifact behavior is unchanged.
 
 ---
 
