@@ -20,8 +20,6 @@
     "defaultRecipient": "ayushi.gupta@rsystems.com",
     "sendSummaryReport": true,
     "cc": [],
-    "recipients": {
-      "ayushiguptaRsys": "ayushi.gupta@rsystems.com"
-    }
+    "recipients": {}
   }
 }
