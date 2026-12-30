@@ -243,7 +243,7 @@ Cascade Merge does not post comments on pull requests. Run reports and configure
 Recipient derivation order:
 
 1. explicit mapping from `email.recipients` (primary for PR owner and workflow runner by login)
-2. workflow-resolved email from GitHub commit history when not mapped: PR owner from the PR's head commits, workflow runner from their recent author commits (GitHub `users.noreply.github.com` addresses are skipped)
+2. workflow-resolved email from GitHub when not mapped, tried in order by `.opencode/cascade-merge/scripts/resolve-notification-recipients.ps1`: PR head commits (PR owner only) → author commits on this repo → public push events on any public repo → public profile email (GitHub `users.noreply.github.com` and bot addresses are skipped). The resolution source is logged as `cascade-merge:recipient-source=owner:<source>` / `runner:<source>`.
 3. commit-author email discovered from branch history (explicit fallback for branch ownership only; must be deliverable)
 4. default from `email.defaultRecipient` / `CASCADE_MERGE_DEFAULT_RECIPIENT`
 5. sender fallback from `email.from` / `CASCADE_MERGE_EMAIL_FROM` (ensures a deliverable address)

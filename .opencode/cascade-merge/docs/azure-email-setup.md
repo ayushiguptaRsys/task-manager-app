@@ -65,9 +65,14 @@ In the GitHub repository, go to **Settings > Secrets and variables > Actions**:
      notifications (used when the PR owner or runner has no mapping).
 4. Optional: map GitHub logins to mailboxes in `email.recipients` in
    `.opencode/cascade-merge/config/cascade-merge.json`. The map is an explicit override —
-   unmapped users are resolved automatically from their commit author emails in the repo
-   (GitHub `users.noreply.github.com` addresses are skipped). Add a mapping when someone's
-   commits use a `noreply` address or an email you do not want to use.
+   unmapped users are resolved automatically by
+   `scripts/resolve-notification-recipients.ps1`, which tries in order: PR head
+   commits (PR owner only) → author commits on this repo → public push events on
+   any public repo → public profile email (GitHub `users.noreply.github.com` and
+   bot addresses are skipped). The source used is logged as
+   `cascade-merge:recipient-source=owner:<source>` / `runner:<source>`. Add a
+   mapping when someone's commits use a `noreply` address, when they have no
+   public GitHub activity at all, or when you want a different mailbox.
 
 ## Step 5 - Smoke-test the sender locally
 
@@ -113,7 +118,7 @@ connection string needed).
 | Workflow log shows `cascade-merge:azure-email=skipped ... missing-config` | Secret `CASCADE_MERGE_ACS_CONNECTION_STRING` or variable `CASCADE_MERGE_ACS_SENDER` is not set | Add them in repository settings (Step 4) |
 | Sender prints `cascade-merge:acs-email=failed` with an auth error | Connection string is wrong or rotated | Re-copy the primary connection string from **Settings > Keys** (Step 3) |
 | Send fails with a sender/domain error | MailFrom address not provisioned or wrong | Check **Email > Domains > MailFrom addresses** (Step 2) and fix `CASCADE_MERGE_ACS_SENDER` |
-| Email sent but a teammate did not receive it | Their login is not mapped and their commits use a `noreply` or different email | Add the login-to-mailbox mapping in `config/cascade-merge.json` (the map overrides auto-resolution) |
+| Email sent but a teammate did not receive it | Their login is not mapped and auto-resolution found nothing usable (commits use a `noreply` address, or they have no commits on this repo, no public push events, and a private profile email) | Add the login-to-mailbox mapping in `config/cascade-merge.json` (the map overrides auto-resolution); check the run log for `cascade-merge:recipient-source=runner:none` |
 | No recipients resolved (`no-recipient` warning) | Neither PR owner nor runner is mapped and no fallback is set | Set variable `CASCADE_MERGE_DEFAULT_RECIPIENT` |
 | Log shows `Attachments dropped after ACS 10 MB reject` | Report/conflict logs exceeded the ACS 10 MB payload limit | Nothing to do: the email is re-sent without attachments by design; full files remain in the run artifacts |
 | Workflow fails at `node @sendArgs` with `Cannot find module '@azure/communication-email'` | Dependencies not installed on the runner | The workflow runs `npm ci` when `package.json` exists; make sure `@azure/communication-email` stays in `devDependencies` |
