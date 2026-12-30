@@ -1,0 +1,523 @@
+name: Cascade merge
+
+on:
+  pull_request:
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Cascade mode
+        required: true
+        type: choice
+        options:
+          - run
+          - resume
+          - fresh
+        default: run
+
+permissions:
+  contents: write
+  pull-requests: read
+  issues: write
+  actions: read
+
+concurrency:
+  group: cascade-merge
+  cancel-in-progress: false
+
+jobs:
+  resolve-config:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    runs-on: windows-latest
+    outputs:
+      should_run: ${{ steps.config.outputs.should_run }}
+      cascade_branch: ${{ steps.config.outputs.cascade_branch }}
+    steps:
+      - name: Check out config branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref || github.ref_name }}
+          fetch-depth: 1
+
+      - name: Resolve configured default branch
+        id: config
+        shell: pwsh
+        env:
+          CASCADE_MERGE_PR_BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+        run: |
+          $configPath = '.opencode/cascade-merge/config/cascade-merge.json'
+          if (-not (Test-Path -LiteralPath $configPath)) {
+            Write-Host "::error::Missing cascade merge config: $configPath"
+            exit 1
+          }
+          $cfg = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+          $branch = [string]$cfg.mainBranch
+          if ([string]::IsNullOrWhiteSpace($branch)) {
+            Write-Host "::error::mainBranch is missing from $configPath"
+            exit 1
+          }
+          $cascadeBranch = $branch
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and -not [string]::IsNullOrWhiteSpace($env:GITHUB_REF_NAME)) {
+            $cascadeBranch = $env:GITHUB_REF_NAME
+          }
+          $shouldRun = $true
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request' -and
+              -not [string]::Equals($env:CASCADE_MERGE_PR_BASE_BRANCH, $branch, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Write-Host "::notice::Skipping Cascade Merge: PR base '$env:CASCADE_MERGE_PR_BASE_BRANCH' does not match configured mainBranch '$branch'."
+            $shouldRun = $false
+          }
+          "cascade_branch=$cascadeBranch" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "should_run=$($shouldRun.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "cascade-merge:workflow-config=loaded path=$configPath mainBranch=$branch cascadeBranch=$cascadeBranch shouldRun=$shouldRun"
+
+  sync:
+    needs: resolve-config
+    if: needs.resolve-config.outputs.should_run == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-config.outputs.cascade_branch }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Resolve run mode
+        id: mode
+        shell: pwsh
+        run: |
+          $mode = '${{ inputs.mode }}'
+          if ([string]::IsNullOrWhiteSpace($mode)) { $mode = 'run' }
+          $scriptArgs = ''
+          if ($mode -eq 'resume') { $scriptArgs = '-Resume' }
+          elseif ($mode -eq 'fresh') { $scriptArgs = '-Fresh' }
+          "mode=$mode" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "script_args=$scriptArgs" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Find previous completed cascade run
+        id: previous-run
+        if: steps.mode.outputs.mode != 'fresh'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $current = [int64]$env:GITHUB_RUN_ID
+          $runs = gh run list --workflow cascade-merge.yml --status completed --json databaseId --limit 30 | ConvertFrom-Json
+          $previous = $null
+          foreach ($run in @($runs | Where-Object { [int64]$_.databaseId -ne $current })) {
+            $runId = [int64]$run.databaseId
+            $response = gh api "repos/${{ github.repository }}/actions/runs/$runId/artifacts?per_page=100" | ConvertFrom-Json
+            $hasState = @($response.artifacts | Where-Object { $_.name -eq 'cascade-merge-state' -and -not $_.expired }).Count -gt 0
+            if ($hasState) {
+              $previous = $run
+              break
+            }
+          }
+          if ($null -eq $previous) {
+            Write-Host "No prior completed cascade-merge run with a usable cascade-merge-state artifact found; resume will start from beginning."
+            "run_id=" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+          else {
+            Write-Host "Using prior run id $($previous.databaseId) for resume artifacts."
+            "run_id=$($previous.databaseId)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+
+      - name: Restore previous state artifact
+        id: restore-state
+        if: steps.mode.outputs.mode != 'fresh' && steps.previous-run.outputs.run_id != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $runId = '${{ steps.previous-run.outputs.run_id }}'
+          $dest = '.opencode/cascade-merge/state'
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          gh run download $runId --repo "${{ github.repository }}" --name 'cascade-merge-state' --dir $dest
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning::Could not restore cascade-merge-state from run $runId; continuing without resume state."
+            "restored=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            exit 0
+          }
+          $hasFiles = $null -ne (Get-ChildItem -LiteralPath $dest -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+          if ($hasFiles) {
+            Write-Host "Restored cascade merge state from run $runId."
+            "restored=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+          else {
+            Write-Host "::warning::State artifact download returned no files; continuing without resume state."
+            "restored=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+
+      - name: Remove restored stale run lock
+        if: steps.mode.outputs.mode != 'fresh' && steps.previous-run.outputs.run_id != '' && steps.restore-state.outputs.restored == 'true'
+        shell: pwsh
+        run: |
+          $lock = '.opencode/cascade-merge/state/run.lock'
+          if (Test-Path -LiteralPath $lock) {
+            Remove-Item -LiteralPath $lock -Force
+            Write-Host "Removed restored lock file: $lock"
+          }
+
+      - name: Ensure prerequisites
+        shell: pwsh
+        env:
+          CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY: "false"
+        run: |
+          $configPath = '.opencode/cascade-merge/config/cascade-merge.json'
+          if (-not (Test-Path -LiteralPath $configPath)) {
+            Write-Host "::error::Missing cascade merge config: $configPath"
+            exit 1
+          }
+          $cfg = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+          $testsEnabled = $false
+          if ($cfg.PSObject.Properties.Name -contains 'useTestCommand') {
+            $testsEnabled = [bool]$cfg.useTestCommand
+          }
+          if ($testsEnabled -and -not (Test-Path -LiteralPath 'package.json')) {
+            Write-Host "::error::Tests are enabled in $configPath but package.json is missing at repository root."
+            exit 1
+          }
+
+          Write-Host "cascade-merge:notification-mode=azure-acs-enabled config=$configPath"
+
+      - name: Set up Node.js
+        if: hashFiles('package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        if: hashFiles('package.json') != ''
+        shell: pwsh
+        run: npm ci --no-audit --no-fund
+
+      - name: Configure git identity
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config core.autocrlf false
+
+      - name: Resolve PR owner notification target
+        id: pr-owner
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_PR_OWNER_LOGIN: ${{ github.event.pull_request.user.login }}
+          EVENT_PR_OWNER_ID: ${{ github.event.pull_request.user.id }}
+          RUNNER_LOGIN: ${{ github.actor }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          & .opencode/cascade-merge/scripts/resolve-notification-recipients.ps1
+
+      - name: Notify workflow started (Azure)
+        if: always()
+        shell: pwsh
+        env:
+          ACS_EMAIL_CONNECTION_STRING: ${{ secrets.CASCADE_MERGE_ACS_CONNECTION_STRING }}
+          ACS_EMAIL_SENDER: ${{ vars.CASCADE_MERGE_ACS_SENDER }}
+          TO_OWNER: ${{ steps.pr-owner.outputs.owner_email }}
+          TO_RUNNER: ${{ steps.pr-owner.outputs.runner_email }}
+          FALLBACK: ${{ vars.CASCADE_MERGE_DEFAULT_RECIPIENT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $to = @($env:TO_OWNER, $env:TO_RUNNER, $env:FALLBACK) |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Select-Object -Unique
+
+          if ($to.Count -eq 0) {
+            Write-Host "::warning::No recipients resolved for Azure workflow-start notification."
+            Write-Host "cascade-merge:azure-email=skipped start no-recipient"
+            exit 0
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:ACS_EMAIL_CONNECTION_STRING) -or [string]::IsNullOrWhiteSpace($env:ACS_EMAIL_SENDER)) {
+            Write-Host "::warning::CASCADE_MERGE_ACS_CONNECTION_STRING secret or CASCADE_MERGE_ACS_SENDER variable is not set; skipping Azure workflow-start notification."
+            Write-Host "cascade-merge:azure-email=skipped start missing-config"
+            exit 0
+          }
+
+          $sendArgs = @(
+            '.opencode/cascade-merge/scripts/send-cascade-email.cjs',
+            '--type', 'workflow-start',
+            '--status', 'started',
+            '--subject', 'Cascade Merge STARTED',
+            '--to', ($to -join ';'),
+            '--run-id', '${{ github.run_id }}',
+            '--run-url', '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+          )
+
+          node @sendArgs
+          $sendExit = $LASTEXITCODE
+          if ($sendExit -eq 0) {
+            Write-Host "cascade-merge:azure-email=sent start -> $($to -join ', ')"
+          }
+          elseif ($sendExit -eq 2) {
+            Write-Host "::warning::Azure workflow-start notification skipped by sender (missing config or recipients)."
+            Write-Host "cascade-merge:azure-email=skipped start sender-skip"
+          }
+          else {
+            Write-Host "::warning::Azure workflow-start notification failed (exit $sendExit)."
+            Write-Host "cascade-merge:azure-email=failed start"
+          }
+          exit 0
+
+      - name: Run cascade merge
+        id: run-cascade-merge
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CASCADE_MERGE_GITHUB_NOTIFICATIONS_ONLY: "true"
+          CASCADE_MERGE_DEFAULT_RECIPIENT: ${{ vars.CASCADE_MERGE_DEFAULT_RECIPIENT }}
+          CASCADE_MERGE_PR_OWNER_LOGIN: ${{ steps.pr-owner.outputs.login }}
+          CASCADE_MERGE_PR_OWNER_EMAIL: ${{ steps.pr-owner.outputs.owner_email }}
+          CASCADE_MERGE_WORKFLOW_RUNNER_EMAIL: ${{ steps.pr-owner.outputs.runner_email }}
+          CASCADE_MERGE_WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          New-Item -ItemType Directory -Force -Path '.opencode/cascade-merge/reports' | Out-Null
+          New-Item -ItemType Directory -Force -Path '.opencode/cascade-merge/state' | Out-Null
+          $runLog = '.opencode/cascade-merge/reports/workflow-cascade-merge.log'
+          $scriptArgs = '${{ steps.mode.outputs.script_args }}'
+
+          if ([string]::IsNullOrWhiteSpace($scriptArgs)) {
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\.opencode\cascade-merge\scripts\cascade-merge-supervised.ps1 2>&1 | Tee-Object -FilePath $runLog
+          }
+          else {
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\.opencode\cascade-merge\scripts\cascade-merge-supervised.ps1 $scriptArgs 2>&1 | Tee-Object -FilePath $runLog
+          }
+
+          $exitCode = $LASTEXITCODE
+          if ($exitCode -ne 0) {
+            $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
+            $summaryPath = '.opencode/cascade-merge/reports/workflow-failure-summary.md'
+            $tail = @()
+            if (Test-Path -LiteralPath $runLog) {
+              $tail = @(Get-Content -LiteralPath $runLog -Tail 80 -ErrorAction SilentlyContinue)
+            }
+            $summary = @(
+              '## Cascade Merge Workflow Failure',
+              '',
+              "Run time: $stamp",
+              "Exit code: $exitCode",
+              '',
+              'The cascade-merge script exited with a non-zero status.',
+              'Review the failed workflow step and attached reports for the cause.',
+              '',
+              '### Last log lines',
+              '```text'
+            ) + $tail + @(
+              '```',
+              ''
+            )
+            $summary | Set-Content -LiteralPath $summaryPath -Encoding utf8
+          }
+          exit $exitCode
+
+      - name: Upload cascade state artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cascade-merge-state
+          path: .opencode/cascade-merge/state/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Upload cascade reports artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cascade-merge-reports
+          path: .opencode/cascade-merge/reports/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Upload cascade live summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cascade-merge-live-summary
+          path: .opencode/cascade-merge/cascade-merge-live-summary.md
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Prepare cascade conflict logs artifact
+        if: always()
+        shell: pwsh
+        run: |
+          $dir = '.opencode/cascade-merge/conflict-logs'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $hasConflictLog = $null -ne (Get-ChildItem -LiteralPath $dir -Recurse -File -Filter 'conflicts-*.log' -ErrorAction SilentlyContinue | Select-Object -First 1)
+
+          if (-not $hasConflictLog) {
+            $runLog = '.opencode/cascade-merge/reports/workflow-cascade-merge.log'
+            $conflictSignals = @()
+            if (Test-Path -LiteralPath $runLog) {
+              $conflictSignals = @(Select-String -Path $runLog -Pattern 'cascade-merge:merge-conflict=|cascade-merge:conflict-log=' -ErrorAction SilentlyContinue)
+            }
+
+            if (@($conflictSignals).Count -gt 0) {
+              $fallback = Join-Path $dir 'workflow-conflict-fallback.log'
+              $lines = @(
+                'Conflict details were detected in workflow output, but a standard conflicts-*.log file was not found.',
+                'Captured conflict lines:',
+                ''
+              ) + @($conflictSignals | ForEach-Object { [string]$_.Line })
+              $lines | Set-Content -LiteralPath $fallback -Encoding utf8
+            }
+            else {
+              $note = Join-Path $dir 'no-conflict-logs.txt'
+              $failedSummary = '.opencode/cascade-merge/reports/workflow-failure-summary.md'
+              if (Test-Path -LiteralPath $failedSummary) {
+                "No unresolved conflicts were produced before the run stopped. See workflow-failure-summary.md for the failure cause." | Set-Content -LiteralPath $note -Encoding utf8
+              }
+              else {
+                "No unresolved conflicts were produced in this run." | Set-Content -LiteralPath $note -Encoding utf8
+              }
+            }
+          }
+
+      - name: Upload cascade conflict logs artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cascade-merge-conflict-logs
+          path: .opencode/cascade-merge/conflict-logs/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Summarize email notification outcome
+        if: always()
+        shell: pwsh
+        run: |
+          $runLog = '.opencode/cascade-merge/reports/workflow-cascade-merge.log'
+          if (-not (Test-Path -LiteralPath $runLog)) {
+            Write-Host "::warning::Could not verify notification status because $runLog was not found."
+            exit 0
+          }
+
+          $mailSent = @(Select-String -Path $runLog -Pattern 'cascade-merge:email=sent summary|cascade-merge:email=sent conflict' -ErrorAction SilentlyContinue)
+          $mailSkipped = @(Select-String -Path $runLog -Pattern 'email-skipped-config|email-summary-no-recipient|email-no-recipient|summary email failed|conflict email failed' -ErrorAction SilentlyContinue)
+          $mailDisabled = @(Select-String -Path $runLog -Pattern 'cascade-merge:email=disabled delivery=github-notifications' -ErrorAction SilentlyContinue)
+
+          if (@($mailSent).Count -gt 0) {
+            Write-Host "Detected cascade-merge email send markers:"
+            $mailSent | ForEach-Object { Write-Host ("  " + [string]$_.Line) }
+          }
+          elseif (@($mailDisabled).Count -gt 0) {
+            Write-Host "Cascade-merge script email is disabled for GitHub workflow runs (Azure-only mode)."
+          }
+          else {
+            Write-Host "::warning::No cascade-merge email send marker detected in run log."
+          }
+
+          if (@($mailSkipped).Count -gt 0) {
+            Write-Host "::warning::Cascade-merge reported notification issues:"
+            $mailSkipped | ForEach-Object { Write-Host ("  " + [string]$_.Line) }
+          }
+
+      - name: Notify workflow completed (Azure)
+        if: always()
+        shell: pwsh
+        env:
+          ACS_EMAIL_CONNECTION_STRING: ${{ secrets.CASCADE_MERGE_ACS_CONNECTION_STRING }}
+          ACS_EMAIL_SENDER: ${{ vars.CASCADE_MERGE_ACS_SENDER }}
+          TO_OWNER: ${{ steps.pr-owner.outputs.owner_email }}
+          TO_RUNNER: ${{ steps.pr-owner.outputs.runner_email }}
+          FALLBACK: ${{ vars.CASCADE_MERGE_DEFAULT_RECIPIENT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $status = "${{ job.status }}"
+          $runUrl = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          $to = @($env:TO_OWNER, $env:TO_RUNNER, $env:FALLBACK) |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Select-Object -Unique
+
+          if ($to.Count -eq 0) {
+            Write-Host "::warning::No recipients resolved for Azure workflow-end notification."
+            Write-Host "cascade-merge:azure-email=skipped end no-recipient"
+            exit 0
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:ACS_EMAIL_CONNECTION_STRING) -or [string]::IsNullOrWhiteSpace($env:ACS_EMAIL_SENDER)) {
+            Write-Host "::warning::CASCADE_MERGE_ACS_CONNECTION_STRING secret or CASCADE_MERGE_ACS_SENDER variable is not set; skipping Azure workflow-end notification."
+            Write-Host "cascade-merge:azure-email=skipped end missing-config"
+            exit 0
+          }
+
+          $runLog = '.opencode/cascade-merge/reports/workflow-cascade-merge.log'
+          $conflictMarkers = @()
+          if (Test-Path -LiteralPath $runLog) {
+            $conflictMarkers = @(
+              Select-String -Path $runLog -Pattern 'cascade-merge:merge-conflict=|cascade-merge:conflict-log=' -ErrorAction SilentlyContinue
+            )
+          }
+          $hasConflict = @($conflictMarkers).Count -gt 0
+
+          $subject = if ($status -eq 'success') { 'Cascade Merge SUCCESS SUMMARY' } else { 'Cascade Merge FAILURE SUMMARY' }
+          if ($hasConflict) {
+            $subject = "$subject [CONFLICT DETECTED]"
+          }
+
+          $sendArgs = @(
+            '.opencode/cascade-merge/scripts/send-cascade-email.cjs',
+            '--type', 'workflow-end',
+            '--status', $status,
+            '--subject', $subject,
+            '--to', ($to -join ';'),
+            '--run-id', '${{ github.run_id }}',
+            '--run-url', $runUrl,
+            '--conflict-count', [string]@($conflictMarkers).Count
+          )
+
+          if ($hasConflict) {
+            $sendArgs += '--has-conflict'
+            $preview = @($conflictMarkers | Select-Object -First 6 | ForEach-Object { [string]$_.Line.Trim() })
+            if (@($preview).Count -gt 0) {
+              $previewPath = '.opencode/cascade-merge/reports/workflow-conflict-preview.txt'
+              ($preview -join "`n") | Set-Content -LiteralPath $previewPath -Encoding utf8
+              $sendArgs += @('--conflict-preview-file', $previewPath)
+            }
+          }
+
+          $reportsRoot = '.opencode/cascade-merge/reports'
+          $reportFile = $null
+          if (Test-Path -LiteralPath $reportsRoot) {
+            $reportFile = Get-ChildItem -LiteralPath $reportsRoot -Recurse -File -Filter '*.md' -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -ne 'workflow-failure-summary.md' } |
+              Sort-Object LastWriteTime -Descending |
+              Select-Object -First 1
+            if ($null -eq $reportFile) {
+              $reportFile = Get-Item -LiteralPath (Join-Path $reportsRoot 'workflow-failure-summary.md') -ErrorAction SilentlyContinue
+            }
+          }
+          if ($reportFile) {
+            $sendArgs += @('--report-snippet-file', $reportFile.FullName)
+            $sendArgs += @('--attach', $reportFile.FullName)
+          }
+
+          $conflictLogDir = '.opencode/cascade-merge/conflict-logs'
+          if (Test-Path -LiteralPath $conflictLogDir) {
+            Get-ChildItem -LiteralPath $conflictLogDir -Recurse -File -Include 'conflicts-*.log', 'workflow-conflict-fallback.log' -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTime |
+              ForEach-Object { $sendArgs += @('--attach', $_.FullName) }
+          }
+
+          node @sendArgs
+          $sendExit = $LASTEXITCODE
+          if ($sendExit -eq 0) {
+            Write-Host "cascade-merge:azure-email=sent end($status) -> $($to -join ', ')"
+          }
+          elseif ($sendExit -eq 2) {
+            Write-Host "::warning::Azure workflow-end notification skipped by sender (missing config or recipients)."
+            Write-Host "cascade-merge:azure-email=skipped end sender-skip"
+          }
+          else {
+            Write-Host "::warning::Azure workflow-end notification failed (exit $sendExit)."
+            Write-Host "cascade-merge:azure-email=failed end"
+          }
+          exit 0
