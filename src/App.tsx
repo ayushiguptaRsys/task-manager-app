@@ -5,7 +5,7 @@ const menuItems = ["Dashboard", "Tasks", "Calendar", "Settings"] as const;
 type MenuItem = (typeof menuItems)[number];
 
 const quickStats = [
-  { label: "Total tasks", value: "42" },
+  { label: "Total tasks", value: "423" },
   { label: "Completed today", value: "8" },
   { label: "Upcoming meetings", value: "3" },
 ];
